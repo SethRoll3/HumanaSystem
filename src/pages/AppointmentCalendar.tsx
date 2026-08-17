@@ -294,7 +294,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
 
   const filteredDayAppointments = dayAppointmentsModal
     ? dayAppointmentsModal.apps.filter(app => {
-      const term = dayAppointmentsSearchTerm.trim().toLowerCase();
+      const term = dayAppointmentsSearchTerm.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
       if (!term) return true;
       const resolvedName = getPatientName(app);
       const patient = patientLookup.get(app.patientId);
@@ -304,7 +304,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
         patient?.billingCode,
         app.patientId
       ].filter(Boolean);
-      return parts.join(' ').toLowerCase().includes(term);
+      return parts.join(' ').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').includes(term);
     })
     : [];
 

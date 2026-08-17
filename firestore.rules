@@ -96,6 +96,12 @@ service cloud.firestore {
       allow write: if esAdmin();
     }
 
+    // PERFILES DIAGNÓSTICOS (diagnostic_profiles)
+    match /diagnostic_profiles/{profileId} {
+      allow read: if esPersonal();
+      allow write: if esAdmin();
+    }
+
     // 6. NOTIFICACIONES
     match /notifications/{notifId} {
       allow read, write: if esPersonal();

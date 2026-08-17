@@ -58,6 +58,7 @@ const calculateBirthDateFromAge = (ageStr: string) => {
 interface PersonalDataProps {
   fullName?: string;
   dpi?: string;
+  isMinor?: boolean;
   billingCode?: string;
   occupation?: string;
   phone?: string;
@@ -70,7 +71,7 @@ interface PersonalDataProps {
 }
 
 const PersonalDataSection = React.memo(({ 
-  fullName, dpi, billingCode, occupation, phone, email, age, birthDate, gender, onChange, onMultiChange 
+  fullName, dpi, isMinor, billingCode, occupation, phone, email, age, birthDate, gender, onChange, onMultiChange 
 }: PersonalDataProps) => {
   return (
     <>
@@ -80,8 +81,18 @@ const PersonalDataSection = React.memo(({
         <input required className="w-full p-4 bg-white border border-slate-200 rounded-2xl text-lg font-bold" value={fullName || ''} onChange={e => onChange('fullName', e.target.value)} placeholder="Nombre Completo" />
       </div>
       <div>
+        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block flex items-center gap-2">
+          <input type="checkbox" checked={!!isMinor} disabled={age !== undefined && age >= 18}
+            onChange={e => onMultiChange({ isMinor: e.target.checked, dpi: e.target.checked ? '000' : (dpi === '000' ? '' : dpi) })}
+            className="w-4 h-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500" />
+          Menor de edad
+        </label>
+      </div>
+      <div>
         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">DPI</label>
-        <input className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-mono font-bold" value={dpi || ''} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); onChange('dpi', numeric); }} placeholder="Solo números" inputMode="numeric" />
+        <input className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-mono font-bold" value={dpi || ''} disabled={!!isMinor}
+          onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); onChange('dpi', numeric); }} placeholder="Solo números" inputMode="numeric" />
+        {isMinor && <p className="text-[10px] text-slate-400 mt-1">Menor de edad — DPI no requerido</p>}
       </div>
       <div>
         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Código Facturación</label>
@@ -481,8 +492,10 @@ export const PatientModal: React.FC<PatientModalProps> = ({
   const handleMultiChange = useCallback((updates: Partial<Patient>) => {
     setFormValues(prev => {
       const nextValues = { ...prev, ...updates };
-      if (updates.age !== undefined && updates.age !== null && updates.age < 18) {
-        nextValues.dpi = '000';
+      if (updates.age !== undefined && updates.age !== null) {
+        nextValues.isMinor = updates.age < 18;
+        if (updates.age < 18) nextValues.dpi = '000';
+        else if (prev.dpi === '000') nextValues.dpi = '';
       }
       return nextValues;
     });
@@ -682,6 +695,7 @@ export const PatientModal: React.FC<PatientModalProps> = ({
             <PersonalDataSection 
               fullName={formValues.fullName}
               dpi={formValues.dpi}
+              isMinor={formValues.isMinor}
               billingCode={formValues.billingCode}
               occupation={formValues.occupation}
               phone={formValues.phone}

@@ -357,8 +357,21 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
               </div>
             </div>
             <div>
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block flex items-center gap-2">
+                <input type="checkbox" checked={!!formValues.isMinor} disabled={formValues.age !== undefined && formValues.age >= 18}
+                  onChange={e => {
+                    const isMinor = e.target.checked;
+                    setFormValues({ ...formValues, isMinor, dpi: isMinor ? '000' : (formValues.dpi === '000' ? '' : formValues.dpi) });
+                  }}
+                  className="w-4 h-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500" />
+                Menor de edad
+              </label>
+            </div>
+            <div>
               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">DPI</label>
-              <input className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-mono font-bold" value={formValues.dpi || ''} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); setFormValues({ ...formValues, dpi: numeric }); }} inputMode="numeric" />
+              <input className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-mono font-bold" value={formValues.dpi || ''} disabled={!!formValues.isMinor}
+                onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); setFormValues({ ...formValues, dpi: numeric }); }} inputMode="numeric" />
+              {formValues.isMinor && <p className="text-[10px] text-slate-400 mt-1">Paciente menor de edad — DPI no requerido</p>}
             </div>
             <div>
               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Código Facturación</label>
@@ -378,11 +391,11 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
             </div>
             <div>
               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Edad</label>
-              <input type="number" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.age ?? ''} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); const birthDate = numeric ? calculateBirthDateFromAge(numeric) : ''; const ageValue = numeric ? parseInt(numeric, 10) : undefined; const dpi = ageValue !== undefined && ageValue < 18 ? '000' : formValues.dpi; setFormValues({ ...formValues, age: ageValue, birthDate, dpi }); }} />
+              <input type="number" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.age ?? ''} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); const birthDate = numeric ? calculateBirthDateFromAge(numeric) : ''; const ageValue = numeric ? parseInt(numeric, 10) : undefined; const isMinor = ageValue !== undefined && ageValue < 18; const dpi = isMinor ? '000' : (formValues.dpi === '000' ? '' : formValues.dpi); setFormValues({ ...formValues, age: ageValue, birthDate, dpi, isMinor }); }} />
             </div>
             <div>
               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Fecha Nacimiento</label>
-              <input type="date" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.birthDate || ''} onChange={e => { const birthDate = e.target.value; const age = calculateAgeFromBirthDate(birthDate); const dpi = age !== undefined && age < 18 ? '000' : formValues.dpi; setFormValues({ ...formValues, birthDate, age, dpi }); }} />
+              <input type="date" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.birthDate || ''} onChange={e => { const birthDate = e.target.value; const age = calculateAgeFromBirthDate(birthDate); const isMinor = age !== undefined && age < 18; const dpi = isMinor ? '000' : (formValues.dpi === '000' ? '' : formValues.dpi); setFormValues({ ...formValues, birthDate, age, dpi, isMinor }); }} />
             </div>
             <div>
               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Género</label>

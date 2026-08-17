@@ -381,18 +381,50 @@ export const ConsultationDetail: React.FC<ConsultationDetailProps> = ({
                             <Pill className="w-5 h-5 text-emerald-600" /> Tratamiento Farmacológico 
                             {renderOmissionBadge('prescription')}
                         </h3>
-                        {consultation.prescription && consultation.prescription.length > 0 ? (
-                            <div className="border rounded-2xl overflow-hidden overflow-x-auto">
-                                <table className="w-full text-sm min-w-[500px]">
-                                    <thead className="bg-slate-200 text-slate-600 font-bold border-b border-slate-300"><tr><th className="p-3 text-left">Medicamento</th><th className="p-3 text-center">Cant</th><th className="p-3 text-left">Indicaciones</th></tr></thead>
-                                    <tbody className="divide-y">
-                                        {consultation.prescription.map((p, idx) => (
-                                            <tr key={idx}><td className="p-3 font-medium text-slate-800">{p.name}</td><td className="p-3 text-center">{p.quantity}</td><td className="p-3 text-slate-600 italic">{p.dosage}</td></tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                        ) : <p className="text-sm text-slate-400 italic">Sin medicamentos recetados.</p>}
+                        {(() => {
+                            const groups = consultation.prescriptionGroups || [];
+                            const hasGroups = groups.length > 0 && groups.some(g => g.items && g.items.length > 0);
+                            if (hasGroups) {
+                                return (
+                                    <div className="space-y-4">
+                                        {groups.map((group, gi) => {
+                                            if (!group.items || group.items.length === 0) return null;
+                                            return (
+                                                <div key={gi}>
+                                                    {group.title && <p className="text-sm font-bold text-slate-700 mb-2">{group.title}</p>}
+                                                    <div className="border rounded-2xl overflow-hidden overflow-x-auto">
+                                                        <table className="w-full text-sm min-w-[500px]">
+                                                            <thead className="bg-slate-200 text-slate-600 font-bold border-b border-slate-300"><tr><th className="p-3 text-left">Medicamento</th><th className="p-3 text-center">Cant</th><th className="p-3 text-left">Indicaciones</th></tr></thead>
+                                                            <tbody className="divide-y">
+                                                                {group.items.map((p, idx) => (
+                                                                    <tr key={idx}><td className="p-3 font-medium text-slate-800">{p.name}</td><td className="p-3 text-center">{p.quantity}</td><td className="p-3 text-slate-600 italic">{p.dosage}</td></tr>
+                                                                ))}
+                                                            </tbody>
+                                                        </table>
+                                                    </div>
+                                                    {group.notes && <p className="text-xs text-slate-500 italic mt-1">{group.notes}</p>}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                );
+                            } else if (consultation.prescription && consultation.prescription.length > 0) {
+                                return (
+                                    <div className="border rounded-2xl overflow-hidden overflow-x-auto">
+                                        <table className="w-full text-sm min-w-[500px]">
+                                            <thead className="bg-slate-200 text-slate-600 font-bold border-b border-slate-300"><tr><th className="p-3 text-left">Medicamento</th><th className="p-3 text-center">Cant</th><th className="p-3 text-left">Indicaciones</th></tr></thead>
+                                            <tbody className="divide-y">
+                                                {consultation.prescription.map((p, idx) => (
+                                                    <tr key={idx}><td className="p-3 font-medium text-slate-800">{p.name}</td><td className="p-3 text-center">{p.quantity}</td><td className="p-3 text-slate-600 italic">{p.dosage}</td></tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                );
+                            } else {
+                                return <p className="text-sm text-slate-400 italic">Sin medicamentos recetados.</p>;
+                            }
+                        })()}
                         
                         {consultation.prescriptionNotes && (
                             <div className="mt-4 p-4 bg-yellow-50 border border-yellow-100 rounded-2xl">

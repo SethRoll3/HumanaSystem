@@ -71,6 +71,7 @@ export const EditConsultationModal: React.FC<EditConsultationModalProps> = ({
                 referralGroups: consultation.referralGroups || [],
                 exams: consultation.exams || [],
                 prescription: consultation.prescription || [],
+                prescriptionGroups: (consultation as any).prescriptionGroups || [{ id: 'group-1', title: 'Receta', items: consultation.prescription || [], notes: consultation.prescriptionNotes || '' }],
                 specialtyReferrals: consultation.specialtyReferrals || [],
                 omittedFields: consultation.omittedFields || {},
                 importantNotices: consultation.importantNotices || '',

@@ -10,9 +10,11 @@ import { performPharmacyMatch, PharmacyMatchResult } from '../../services/pharma
 import { medicineNormalizationService, MedNormalizationRule, DuplicateCluster, detectDuplicateClusters, buildNormalizationMap, normalizeWithMap, buildActiveIngredientMap } from '../../services/medicineNormalizationService';
 import { Appointment, Consultation, Patient, PrescriptionItem, UserProfile, DoctorDaySchedule, Medicine, Pathology } from '../../types';
 import { gtDateToMs, msToGtDateStr } from '../../utils/gtTimezone';
-import { calculatePharmacyFillRate } from '../../utils/pharmacyFillRate';
+import { calculatePharmacyFillRate, calculateWeeklyFillRate } from '../../utils/pharmacyFillRate';
+import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ComposedChart, Bar, BarChart, Line, Cell } from 'recharts';
 import { categorizeDiagnosis, loadAllCache, getRecentSubtypes, CategorizationResult } from '../../utils/diagnosisCategorization';
 import { CleanExternalMedicines } from './CleanExternalMedicines';
+import { generateMegaExcel, MegaExportData } from '../../utils/reportExportService';
 // @ts-ignore
 import ExcelJS from 'exceljs';
 
@@ -43,7 +45,7 @@ const normalizeText = (value: string) =>
 
 const getMissingFields = (patient: Patient) => {
   const missing: string[] = [];
-  if (!patient.dpi) missing.push('DPI');
+  if (!patient.dpi && !patient.isMinor) missing.push('DPI');
   if (!patient.billingCode) missing.push('Código Facturación');
   if (!patient.phone) missing.push('Teléfono');
   if (!patient.gender) missing.push('Género');
@@ -215,6 +217,8 @@ export const ReportsDashboard: React.FC = () => {
   const [showSpecialtyModal, setShowSpecialtyModal] = useState<'total' | 'new' | 're' | null>(null);
   const [showUnfinishedConsultationsModal, setShowUnfinishedConsultationsModal] = useState(false);
   const [showDoctorsNotPrescribingModal, setShowDoctorsNotPrescribingModal] = useState(false);
+  const [showMegaExportModal, setShowMegaExportModal] = useState(false);
+  const [megaExporting, setMegaExporting] = useState(false);
 
   useEffect(() => {
     if (!selectedMoleculeForModal && !selectedMedicationForModal) return;
@@ -494,7 +498,7 @@ export const ReportsDashboard: React.FC = () => {
   }, [inventoryMeds, externalMeds]);
 
   const prescriptionItems = useMemo(() => {
-    const items: Array<PrescriptionItem & { doctorId?: string; doctorName?: string; activeIngredient?: string; provider?: string; consultationDate?: number }> = [];
+    const items: Array<PrescriptionItem & { doctorId?: string; doctorName?: string; patientName?: string; activeIngredient?: string; provider?: string; consultationDate?: number }> = [];
     consultations.forEach(c => {
       (c.prescription || []).forEach(item => {
         const key = normalizeText(item.name || '');
@@ -503,6 +507,7 @@ export const ReportsDashboard: React.FC = () => {
           ...item,
           doctorId: c.doctorId,
           doctorName: c.doctorName,
+          patientName: c.patientName,
           activeIngredient: medInfo?.activeIngredient,
           provider: medInfo?.provider,
           consultationDate: c.date
@@ -528,6 +533,11 @@ export const ReportsDashboard: React.FC = () => {
   const pharmacyFillRate = useMemo(() => {
     return calculatePharmacyFillRate(consultations, inventoryWithStock);
   }, [consultations, inventoryWithStock]);
+
+  const weeklyFillRate = useMemo(() => {
+    const range = getDateRange(startDate, endDate);
+    return calculateWeeklyFillRate(consultations, inventoryWithStock, range.start, range.end);
+  }, [consultations, inventoryWithStock, startDate, endDate]);
 
   const kpis = useMemo(() => {
     const totalConsultations = consultations.length;
@@ -1746,6 +1756,45 @@ export const ReportsDashboard: React.FC = () => {
     await downloadWorkbook(workbook, `Reporte_Medico_Detallado_${selectedDoctor.name}.xlsx`);
   };
 
+  const handleExportPrescriptionsDetail = async () => {
+    if (prescriptionItems.length === 0) {
+      toast.error('No hay recetas en el rango seleccionado');
+      return;
+    }
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Recetas Detalladas', { views: [{ showGridLines: false }] });
+    sheet.columns = [
+      { width: 15 }, { width: 35 }, { width: 30 }, { width: 18 }, { width: 40 }, { width: 12 }, { width: 45 }, { width: 15 },
+    ];
+
+    addWorkbookTitle(sheet, 'RECETAS DETALLADAS', `Rango: ${startDate} a ${endDate} • ${prescriptionItems.length} items`);
+
+    const headerRow = sheet.addRow(['Fecha', 'Paciente', 'Doctor', 'Especialidad', 'Medicamento', 'Cantidad', 'Dosis', 'Tipo']);
+    applyHeaderStyle(headerRow, 'FF1E293B');
+
+    prescriptionItems.forEach(item => {
+      const dateStr = item.consultationDate
+        ? new Date(item.consultationDate).toLocaleDateString('es-GT', { timeZone: 'America/Guatemala' })
+        : '';
+      const row = sheet.addRow([
+        dateStr,
+        item.patientName || '',
+        item.doctorName || '',
+        '',
+        item.name || '',
+        item.quantity || 0,
+        item.dosage || '',
+        item.isExternal ? 'Externo' : 'Inventario',
+      ]);
+      row.font = { name: 'Arial', size: 10 };
+      row.alignment = { vertical: 'middle' };
+      row.border = { bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } } };
+    });
+
+    sheet.autoFilter = { from: { row: 8, column: 1 }, to: { row: 8, column: 8 } };
+    await downloadWorkbook(workbook, `Recetas_Detalladas_${startDate}_${endDate}.xlsx`);
+  };
+
   const handleExportPharmacy = async () => {
     const selected = pharmacyReports.find(r => r.id === selectedReportId);
     if (!selected) return;
@@ -1843,6 +1892,46 @@ export const ReportsDashboard: React.FC = () => {
     await downloadWorkbook(workbook, `Match_Farmacia_Completo_${selected.fileName}.xlsx`);
   };
 
+  const handleMegaExport = async () => {
+    setMegaExporting(true);
+    try {
+      const exportData: MegaExportData = {
+        startDate,
+        endDate,
+        totalConsultations: kpis.totalConsultations,
+        newConsultations: kpis.newConsultations,
+        reConsultations: kpis.reConsultations,
+        unfinishedCount: unfinishedConsultationsList.length,
+        totalAppointments: kpis.totalAppointments,
+        totalArrived: kpis.totalArrived,
+        weeklyFillRate,
+        pharmacyFillRate,
+        totalPatients: patients.length,
+        criticalPatients: patients.filter(p => getMissingFields(p).length >= 5).length,
+        alertPatients: patients.filter(p => { const m = getMissingFields(p).length; return m >= 3 && m < 5; }).length,
+        okPatients: patients.filter(p => getMissingFields(p).length < 3).length,
+        capacityContracted: doctorSchedules.reduce((acc, s) => acc + (s.maxPatients || 0), 0),
+        capacityAttended: arrivedAppointments.length,
+        totalInternalItems: filteredMedicineStats.internalItems,
+        totalExternalItems: filteredMedicineStats.externalItems,
+        totalItems: filteredMedicineStats.totalItems,
+        internalMedicines: filteredMedicineStats.internalMedicines.slice(0, 50),
+        externalMedicines: filteredMedicineStats.externalMedicines.slice(0, 50),
+        molecules: filteredMedicineStats.molecules.slice(0, 8),
+        topDoctors: filteredMedicineStats.doctors.slice(0, 8),
+        consultations,
+      };
+      await generateMegaExcel(exportData);
+      toast.success('Mega resumen exportado correctamente');
+      setShowMegaExportModal(false);
+    } catch (e) {
+      console.error('Error exporting mega report:', e);
+      toast.error('Error al exportar el mega resumen');
+    } finally {
+      setMegaExporting(false);
+    }
+  };
+
   const setPreset = (preset: 'week' | 'month' | 'year' | 'iso') => {
     const today = new Date();
     if (preset === 'week') {
@@ -1906,6 +1995,9 @@ export const ReportsDashboard: React.FC = () => {
           </div>
           <button onClick={refreshData} className="p-2 bg-brand-600 text-white rounded-xl hover:bg-brand-700 shadow">
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+          <button onClick={() => setShowMegaExportModal(true)} className="px-4 py-2 text-sm font-bold rounded-xl bg-slate-900 text-white flex items-center gap-2 hover:bg-slate-800 shadow">
+            <Download className="w-4 h-4" /> Mega Resumen
           </button>
         </div>
       </div>
@@ -2600,6 +2692,9 @@ export const ReportsDashboard: React.FC = () => {
               <p className="text-base text-slate-500">Frecuencia de prescripción por molécula, proveedor y médico</p>
             </div>
             <div className="flex items-center gap-3">
+              <button onClick={handleExportPrescriptionsDetail} className="px-4 py-2 text-base font-bold rounded-xl bg-emerald-600 text-white flex items-center gap-2 hover:bg-emerald-700 transition">
+                <FileSpreadsheet className="w-4 h-4" /> Recetas Detalladas
+              </button>
               <button onClick={handleExportMedicines} className="px-4 py-2 text-base font-bold rounded-xl bg-slate-900 text-white flex items-center gap-2">
                 <Download className="w-4 h-4" /> Exportar Excel
               </button>
@@ -3349,6 +3444,110 @@ export const ReportsDashboard: React.FC = () => {
             </div>
           </div>
 
+          {/* Tendencia semanal de fill rate */}
+          {weeklyFillRate.length > 0 && (
+            <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="p-5 border-b border-slate-200 bg-slate-50">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+                      <Activity className="w-5 h-5 text-brand-600" />
+                      Tendencia Semanal — % Recetas Completas
+                    </h3>
+                    <p className="text-sm text-slate-500 mt-1">
+                      Evolución semana a semana del porcentaje de recetas 100% surtibles
+                    </p>
+                  </div>
+                  {weeklyFillRate.length >= 2 && (
+                    <div className={`px-3 py-1.5 rounded-full text-sm font-bold flex items-center gap-1 ${
+                      weeklyFillRate[weeklyFillRate.length - 1].completeRate >= weeklyFillRate[weeklyFillRate.length - 2].completeRate
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-rose-50 text-rose-700'
+                    }`}>
+                      {weeklyFillRate[weeklyFillRate.length - 1].completeRate >= weeklyFillRate[weeklyFillRate.length - 2].completeRate ? '▲' : '▼'}
+                      {((weeklyFillRate[weeklyFillRate.length - 1].completeRate - weeklyFillRate[weeklyFillRate.length - 2].completeRate) * 100).toFixed(1)}%
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="p-5">
+                <ResponsiveContainer width="100%" height={320}>
+                  <BarChart data={weeklyFillRate.map(w => ({
+                    ...w,
+                    completePct: Math.round(w.completeRate * 100),
+                  }))} margin={{ top: 10, right: 20, left: 10, bottom: 10 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                    <XAxis dataKey="weekLabel" tick={{ fontSize: 13, fill: '#334155', fontWeight: 600 }} />
+                    <YAxis domain={[0, 100]} tick={{ fontSize: 13, fill: '#334155', fontWeight: 600 }}
+                      label={{ value: '% Recetas surtidas', angle: -90, position: 'insideLeft', style: { fontSize: 13, fill: '#334155', fontWeight: 600 } }} />
+                    <Tooltip
+                      contentStyle={{ borderRadius: '12px', border: '1px solid #e2e8f0', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.1)', fontSize: 14 }}
+                      formatter={(value: number) => [`${value}%`, 'Recetas surtidas']}
+                      labelFormatter={(label: string) => `Semana: ${label}`}
+                    />
+                    <Bar dataKey="completePct" radius={[6, 6, 0, 0]} name="completePct">
+                      {weeklyFillRate.map((w, idx) => {
+                        const pct = Math.round(w.completeRate * 100);
+                        return (
+                          <Cell key={idx} fill={pct >= 80 ? '#10b981' : pct >= 50 ? '#f59e0b' : '#ef4444'} />
+                        );
+                      })}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+                <div className="flex items-center justify-center gap-6 mt-4 text-sm font-semibold">
+                  <span className="flex items-center gap-2"><span className="w-4 h-4 rounded bg-emerald-500 inline-block"></span> Bien (80%+)</span>
+                  <span className="flex items-center gap-2"><span className="w-4 h-4 rounded bg-amber-500 inline-block"></span> Regular (50-79%)</span>
+                  <span className="flex items-center gap-2"><span className="w-4 h-4 rounded bg-red-500 inline-block"></span> Bajo (menos de 50%)</span>
+                </div>
+              </div>
+
+              {/* Tabla resumen semanal */}
+              <div className="border-t border-slate-200">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-50">
+                      <tr className="text-left text-slate-500 text-xs uppercase tracking-widest">
+                        <th className="p-3 font-bold">Semana</th>
+                        <th className="p-3 font-bold text-center">Recetas</th>
+                        <th className="p-3 font-bold text-center">Completas</th>
+                        <th className="p-3 font-bold text-center">% Completas</th>
+                        <th className="p-3 font-bold text-center">Fill Rate Prom.</th>
+                        <th className="p-3 font-bold text-center">Tendencia</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {weeklyFillRate.map((w, idx) => {
+                        const prev = idx > 0 ? weeklyFillRate[idx - 1] : null;
+                        const trend = prev ? w.completeRate - prev.completeRate : 0;
+                        return (
+                          <tr key={w.weekKey} className="border-t border-slate-100 hover:bg-slate-50">
+                            <td className="p-3 font-medium text-slate-700">{w.weekKey}</td>
+                            <td className="p-3 text-center font-bold text-slate-800">{formatNumber(w.totalRecipes)}</td>
+                            <td className="p-3 text-center font-bold text-emerald-700">{formatNumber(w.completeRecipes)}</td>
+                            <td className="p-3 text-center">
+                              <span className={`font-bold ${w.completeRate >= 0.8 ? 'text-emerald-700' : w.completeRate >= 0.5 ? 'text-amber-700' : 'text-rose-700'}`}>
+                                {(w.completeRate * 100).toFixed(1)}%
+                              </span>
+                            </td>
+                            <td className="p-3 text-center text-slate-600">{(w.averageRate * 100).toFixed(1)}%</td>
+                            <td className="p-3 text-center">
+                              {prev ? (
+                                <span className={`text-sm font-bold ${trend > 0 ? 'text-emerald-600' : trend < 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                                  {trend > 0 ? '▲' : trend < 0 ? '▼' : '▬'} {Math.abs(trend * 100).toFixed(1)}%
+                                </span>
+                              ) : <span className="text-slate-300">—</span>}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Distribución de fill rate (5 buckets) */}
           <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
             <div className="p-5 border-b border-slate-200 bg-slate-50">
@@ -3634,6 +3833,53 @@ export const ReportsDashboard: React.FC = () => {
               >
                 {uploadingPharmacy ? <Loader2 className="w-4 h-4 animate-spin" /> : <UploadCloud className="w-4 h-4" />}
                 Subir Reporte
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Mega Resumen */}
+      {showMegaExportModal && (
+        <div className="fixed inset-0 z-[9999] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="p-6 border-b border-slate-100">
+              <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+                <Download className="w-5 h-5 text-brand-600" />
+                Mega Resumen de Reportes
+              </h3>
+              <p className="text-base text-slate-500 mt-1">
+                Exporta un resumen completo de todas las secciones del dashboard.
+              </p>
+            </div>
+            <div className="p-6 space-y-4">
+              <div className="bg-slate-50 rounded-2xl p-4">
+                <p className="text-sm font-bold text-slate-500 uppercase tracking-widest mb-2">Rango actual del dashboard</p>
+                <p className="text-base font-bold text-slate-800">{periodLabel}</p>
+                <p className="text-sm text-slate-400 mt-1">Se exportará exactamente lo que se muestra en pantalla.</p>
+              </div>
+
+              <div className="bg-brand-50 rounded-2xl p-4 border border-brand-100">
+                <p className="text-sm font-bold text-brand-700 mb-2">Secciones incluidas:</p>
+                <div className="grid grid-cols-2 gap-2 text-sm text-brand-600">
+                  <span className="flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Resumen Ejecutivo</span>
+                  <span className="flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Calidad</span>
+                  <span className="flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Clínicas</span>
+                  <span className="flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Medicamentos</span>
+                  <span className="flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Farmacia</span>
+                  <span className="flex items-center gap-1 text-slate-400"><X className="w-3.5 h-3.5" /> Médicos (excluido)</span>
+                </div>
+              </div>
+            </div>
+            <div className="px-6 py-4 border-t border-slate-100 flex items-center justify-end gap-3">
+              <button onClick={() => setShowMegaExportModal(false)}
+                className="px-4 py-2.5 text-sm font-bold rounded-xl text-slate-500 hover:bg-slate-100 transition-colors">
+                Cancelar
+              </button>
+              <button onClick={handleMegaExport} disabled={megaExporting}
+                className="px-6 py-2.5 text-sm font-bold rounded-xl bg-slate-900 text-white hover:bg-slate-800 transition-colors flex items-center gap-2 disabled:opacity-50">
+                {megaExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                {megaExporting ? 'Generando...' : 'Descargar Excel'}
               </button>
             </div>
           </div>

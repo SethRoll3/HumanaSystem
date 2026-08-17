@@ -109,9 +109,10 @@ export const AgendaListView: React.FC<AgendaListViewProps> = ({
           {appointments
             .filter(appt => {
               if (!showSearch || !searchTerm) return true;
-              const p = (appt.patientName || '').toLowerCase();
-              const d = (appt.doctorName || '').toLowerCase();
-              const term = searchTerm.toLowerCase().trim();
+              const normalizeSearch = (t: string) => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+              const term = normalizeSearch(searchTerm);
+              const p = normalizeSearch(appt.patientName || '');
+              const d = normalizeSearch(appt.doctorName || '');
               return p.includes(term) || d.includes(term);
             })
             .map(appt => {

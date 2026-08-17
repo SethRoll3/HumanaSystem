@@ -4,6 +4,7 @@ import {
   calculateRecipeFillRate,
   bucketize,
   calculatePharmacyFillRate,
+  calculateWeeklyFillRate,
   FillBucket,
 } from '../utils/pharmacyFillRate';
 import { Medicine, PrescriptionItem } from '../types';
@@ -204,5 +205,103 @@ describe('calculatePharmacyFillRate', () => {
     ];
     const r = calculatePharmacyFillRate(consultations, []);
     expect(r.buckets['0-24%']).toBe(1);
+  });
+});
+
+describe('calculateWeeklyFillRate', () => {
+  const inv = (name: string, stock: number): Medicine =>
+    med({ name, stock, id: `med-${name}` });
+
+  const consult = (dateStr: string, items: PrescriptionItem[]) => ({
+    date: new Date(dateStr).getTime(),
+    prescription: items,
+  });
+
+  it('returns empty array when no consultations', () => {
+    const result = calculateWeeklyFillRate([], [], new Date('2026-01-01'), new Date('2026-01-31'));
+    expect(result).toEqual([]);
+  });
+
+  it('skips consultations without prescription', () => {
+    const result = calculateWeeklyFillRate(
+      [{ date: new Date('2026-01-05').getTime(), prescription: undefined }],
+      [],
+      new Date('2026-01-01'),
+      new Date('2026-01-31')
+    );
+    expect(result).toEqual([]);
+  });
+
+  it('skips consultations outside date range', () => {
+    const result = calculateWeeklyFillRate(
+      [consult('2026-03-10', [item({ quantity: 1 })])],
+      [],
+      new Date('2026-01-01'),
+      new Date('2026-01-31')
+    );
+    expect(result).toEqual([]);
+  });
+
+  it('groups consultations into correct ISO weeks', () => {
+    // Use noon UTC to avoid timezone date-shifting issues
+    const consultations = [
+      { date: Date.UTC(2026, 0, 5, 12), prescription: [item({ quantity: 1 })] },  // Mon W2
+      { date: Date.UTC(2026, 0, 6, 12), prescription: [item({ quantity: 1 })] },  // Tue W2
+      { date: Date.UTC(2026, 0, 13, 12), prescription: [item({ quantity: 1 })] }, // Tue W3
+    ];
+    const result = calculateWeeklyFillRate(consultations, [], new Date(Date.UTC(2026, 0, 1, 12)), new Date(Date.UTC(2026, 0, 31, 12)));
+    expect(result).toHaveLength(2);
+    expect(result[0].totalRecipes).toBe(2);
+    expect(result[1].totalRecipes).toBe(1);
+  });
+
+  it('calculates completeRate correctly', () => {
+    const inventory = [inv('Paracetamol 500mg', 100)];
+    const consultations = [
+      { date: Date.UTC(2026, 0, 5, 12), prescription: [item({ quantity: 1 })] },
+      { date: Date.UTC(2026, 0, 6, 12), prescription: [item({ quantity: 1 })] },
+    ];
+    const result = calculateWeeklyFillRate(consultations, inventory, new Date(Date.UTC(2026, 0, 1, 12)), new Date(Date.UTC(2026, 0, 31, 12)));
+    expect(result).toHaveLength(1);
+    expect(result[0].completeRecipes).toBe(2);
+    expect(result[0].completeRate).toBe(1.0);
+  });
+
+  it('calculates partial completeRate', () => {
+    const inventory = [inv('Paracetamol 500mg', 100)];
+    const consultations = [
+      { date: Date.UTC(2026, 0, 5, 12), prescription: [item({ quantity: 1 })] },
+      { date: Date.UTC(2026, 0, 6, 12), prescription: [item({ name: 'UnknownMed', medId: 'x', quantity: 1 })] },
+    ];
+    const result = calculateWeeklyFillRate(consultations, inventory, new Date(Date.UTC(2026, 0, 1, 12)), new Date(Date.UTC(2026, 0, 31, 12)));
+    expect(result).toHaveLength(1);
+    expect(result[0].completeRecipes).toBe(1);
+    expect(result[0].totalRecipes).toBe(2);
+    expect(result[0].completeRate).toBeCloseTo(0.5, 5);
+  });
+
+  it('sums totalItems per week', () => {
+    const consultations = [
+      { date: Date.UTC(2026, 0, 5, 12), prescription: [item({ quantity: 3 }), item({ quantity: 2, name: 'B', medId: 'b' })] },
+    ];
+    const result = calculateWeeklyFillRate(consultations, [], new Date(Date.UTC(2026, 0, 1, 12)), new Date(Date.UTC(2026, 0, 31, 12)));
+    expect(result[0].totalItems).toBe(5);
+  });
+
+  it('returns results sorted chronologically by weekKey', () => {
+    const consultations = [
+      { date: Date.UTC(2026, 0, 13, 12), prescription: [item({ quantity: 1 })] },
+      { date: Date.UTC(2026, 0, 5, 12), prescription: [item({ quantity: 1 })] },
+    ];
+    const result = calculateWeeklyFillRate(consultations, [], new Date(Date.UTC(2026, 0, 1, 12)), new Date(Date.UTC(2026, 0, 31, 12)));
+    expect(result[0].weekKey < result[1].weekKey).toBe(true);
+  });
+
+  it('handles empty inventory gracefully', () => {
+    const consultations = [{ date: Date.UTC(2026, 0, 5, 12), prescription: [item({ quantity: 1 })] }];
+    const result = calculateWeeklyFillRate(consultations, [], new Date(Date.UTC(2026, 0, 1, 12)), new Date(Date.UTC(2026, 0, 31, 12)));
+    expect(result).toHaveLength(1);
+    expect(result[0].completeRate).toBe(0);
+    expect(result[0].averageRate).toBe(0);
   });
 });

@@ -152,3 +152,103 @@ export function calculatePharmacyFillRate(
     topPrescribed,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Weekly Fill Rate — para comparativa semana a semana
+// ---------------------------------------------------------------------------
+
+export interface WeeklyFillRate {
+  weekKey: string;
+  weekLabel: string;
+  totalRecipes: number;
+  completeRecipes: number;
+  completeRate: number;
+  averageRate: number;
+  totalItems: number;
+}
+
+function getIsoWeekKey(date: Date): string {
+  const temp = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNum = temp.getUTCDay() || 7;
+  temp.setUTCDate(temp.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(temp.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((temp.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
+  return `${temp.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function getIsoWeekRange(weekKey: string): { start: Date; end: Date; label: string } {
+  const [yearStr, weekStr] = weekKey.split('-W');
+  const year = parseInt(yearStr, 10);
+  const week = parseInt(weekStr, 10);
+
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const dayOfWeek = jan4.getUTCDay() || 7;
+  const weekStart = new Date(jan4);
+  weekStart.setUTCDate(jan4.getUTCDate() - dayOfWeek + 1 + (week - 1) * 7);
+  weekStart.setUTCHours(0, 0, 0, 0);
+
+  const weekEnd = new Date(weekStart);
+  weekEnd.setUTCDate(weekStart.getUTCDate() + 6);
+  weekEnd.setUTCHours(23, 59, 59, 999);
+
+  const fmt = (d: Date) =>
+    d.toLocaleDateString('es-GT', { timeZone: 'America/Guatemala', day: 'numeric', month: 'short' });
+
+  return { start: weekStart, end: weekEnd, label: `${fmt(weekStart)} – ${fmt(weekEnd)}` };
+}
+
+/**
+ * Calcula el fill rate semana a semana para un rango de fechas dado.
+ * Retorna un array ordenado cronológicamente con el % de recetas completas por semana.
+ */
+export function calculateWeeklyFillRate(
+  consultations: Array<{ date: number; prescription?: PrescriptionItem[] }>,
+  inventory: Medicine[],
+  rangeStart: Date,
+  rangeEnd: Date
+): WeeklyFillRate[] {
+  const stockIndex = buildInventoryStockIndex(inventory);
+
+  const weekMap = new Map<string, { recipes: number; complete: number; totalRate: number; rateCount: number; totalItems: number }>();
+
+  for (const c of consultations) {
+    if (!c.date) continue;
+    const cDate = new Date(c.date);
+    if (cDate < rangeStart || cDate > rangeEnd) continue;
+    if (!c.prescription || c.prescription.length === 0) continue;
+
+    const wk = getIsoWeekKey(cDate);
+    if (!weekMap.has(wk)) {
+      weekMap.set(wk, { recipes: 0, complete: 0, totalRate: 0, rateCount: 0, totalItems: 0 });
+    }
+    const w = weekMap.get(wk)!;
+    w.recipes++;
+
+    const rate = calculateRecipeFillRate(c.prescription, stockIndex);
+    if (rate !== null) {
+      w.totalRate += rate;
+      w.rateCount++;
+      if (rate >= 1) w.complete++;
+    }
+    for (const item of c.prescription) {
+      w.totalItems += item.quantity || 1;
+    }
+  }
+
+  const result: WeeklyFillRate[] = Array.from(weekMap.entries())
+    .map(([weekKey, data]) => {
+      const range = getIsoWeekRange(weekKey);
+      return {
+        weekKey,
+        weekLabel: range.label,
+        totalRecipes: data.recipes,
+        completeRecipes: data.complete,
+        completeRate: data.recipes > 0 ? data.complete / data.recipes : 0,
+        averageRate: data.rateCount > 0 ? data.totalRate / data.rateCount : 0,
+        totalItems: data.totalItems,
+      };
+    })
+    .sort((a, b) => a.weekKey.localeCompare(b.weekKey));
+
+  return result;
+}

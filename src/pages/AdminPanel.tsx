@@ -21,6 +21,7 @@ import { getClinics, createClinic, updateClinic, deleteClinic } from '../service
 import { DoctorScheduleAdmin } from '../components/Admin/DoctorScheduleManager.tsx';
 import { QualityReportsAudit } from '../components/Admin/QualityReportsAudit.tsx';
 import { ReportsDashboard } from '../components/Admin/ReportsDashboard.tsx';
+import { DiagnosticProfilesAdmin } from '../components/Admin/DiagnosticProfilesAdmin.tsx';
 // @ts-ignore
 import * as XLSX from 'xlsx';
 
@@ -28,7 +29,7 @@ interface AdminPanelProps {
   user: UserProfile;
 }
 
-type AdminTab = 'users' | 'patients' | 'inventory' | 'laboratories' | 'external' | 'pathologies' | 'specialties' | 'forms' | 'logs' | 'security' | 'accounting' | 'clinics' | 'doctor_schedule' | 'quality_reports' | 'reports_dashboard';
+type AdminTab = 'users' | 'patients' | 'inventory' | 'laboratories' | 'external' | 'pathologies' | 'specialties' | 'forms' | 'logs' | 'security' | 'accounting' | 'clinics' | 'doctor_schedule' | 'quality_reports' | 'reports_dashboard' | 'diagnostic_profiles';
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
@@ -173,7 +174,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
         return;
     }
 
-    if (activeTab === 'accounting' || activeTab === 'forms' || activeTab === 'doctor_schedule') {
+    if (activeTab === 'accounting' || activeTab === 'forms' || activeTab === 'doctor_schedule' || activeTab === 'diagnostic_profiles' || activeTab === 'quality_reports' || activeTab === 'reports_dashboard') {
         setLoading(false);
         return;
     }
@@ -588,6 +589,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
       { id: 'patients', label: 'Pacientes', icon: ClipboardList },
       { id: 'inventory', label: 'Inventario', icon: Package },
       { id: 'laboratories', label: 'Laboratorios', icon: FlaskConical }, 
+      { id: 'diagnostic_profiles', label: 'Perfiles Diagnósticos', icon: FlaskConical },
       { id: 'external', label: 'Meds. Externos', icon: Globe },
       { id: 'pathologies', label: 'Patologías', icon: Stethoscope },
       { id: 'specialties', label: 'Especialidades', icon: Stethoscope },
@@ -664,6 +666,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
                 </div>
             ) : activeTab === 'quality_reports' ? (
                 <QualityReportsAudit />
+            ) : activeTab === 'diagnostic_profiles' ? (
+                <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden flex flex-col min-h-[650px]">
+                    <DiagnosticProfilesAdmin />
+                </div>
             ) : activeTab === 'security' ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 md:p-8">
@@ -926,13 +932,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
                                         />
                                     </div>
                                 </div>
-                                <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">DPI</label><input className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-mono font-bold" value={formValues.dpi || ''} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); setFormValues({...formValues, dpi: numeric}); }} inputMode="numeric" /></div>
+                                <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block flex items-center gap-2"><input type="checkbox" checked={!!formValues.isMinor} disabled={formValues.age && parseInt(formValues.age) >= 18} onChange={e => setFormValues({...formValues, isMinor: e.target.checked, dpi: e.target.checked ? '000' : (formValues.dpi === '000' ? '' : formValues.dpi)})} className="w-4 h-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500" /> Menor de edad</label></div>
+                                <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">DPI</label><input className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-mono font-bold" value={formValues.dpi || ''} disabled={!!formValues.isMinor} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); setFormValues({...formValues, dpi: numeric}); }} inputMode="numeric" />{formValues.isMinor && <p className="text-[10px] text-slate-400 mt-1">Menor de edad — DPI no requerido</p>}</div>
                                 <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Código Facturación</label><input className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-mono font-bold" value={formValues.billingCode || ''} onChange={e => setFormValues({...formValues, billingCode: e.target.value})} /></div>
                                 <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Ocupación</label><input className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.occupation || ''} onChange={e => setFormValues({...formValues, occupation: e.target.value})} /></div>
                                 <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Teléfono del Paciente</label><input required className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.phone || ''} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); setFormValues({...formValues, phone: numeric}); }} /></div>
                                 <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Email del Paciente</label><input type="email" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.email || ''} onChange={e => setFormValues({...formValues, email: e.target.value})} /></div>
-                                <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Edad</label><input type="number" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.age || ''} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); const birthDate = numeric ? calculateBirthDateFromAge(numeric) : ''; setFormValues({...formValues, age: numeric, birthDate}); }} /></div>
-                                <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Fecha Nacimiento</label><input type="date" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.birthDate || ''} onChange={e => { const birthDate = e.target.value; const age = calculateAgeFromBirthDate(birthDate); setFormValues({...formValues, birthDate, age}); }} /></div>
+                                <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Edad</label><input type="number" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.age || ''} onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); const birthDate = numeric ? calculateBirthDateFromAge(numeric) : ''; const ageNum = numeric ? parseInt(numeric, 10) : undefined; const isMinor = ageNum !== undefined && ageNum < 18; setFormValues({...formValues, age: numeric, birthDate, isMinor, dpi: isMinor ? '000' : (formValues.dpi === '000' ? '' : formValues.dpi)}); }} /></div>
+                                <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Fecha Nacimiento</label><input type="date" className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.birthDate || ''} onChange={e => { const birthDate = e.target.value; const age = calculateAgeFromBirthDate(birthDate); const ageNum = age ? parseInt(age, 10) : undefined; const isMinor = ageNum !== undefined && ageNum < 18; setFormValues({...formValues, birthDate, age, isMinor, dpi: isMinor ? '000' : (formValues.dpi === '000' ? '' : formValues.dpi)}); }} /></div>
                                 <div><label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Género</label><select required className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.gender || ''} onChange={e => setFormValues({...formValues, gender: e.target.value})}><option value="" disabled>-- Seleccionar Género --</option><option value="M">Masculino</option><option value="F">Femenino</option></select></div>
                                 
                                 <div className="md:col-span-2 text-sm font-bold text-brand-600 uppercase tracking-widest border-b border-brand-100 pb-2 mb-2 mt-4">Dirección Domiciliar</div>

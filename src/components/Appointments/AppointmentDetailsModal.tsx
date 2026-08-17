@@ -299,11 +299,7 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
     (userRole === 'admin' || userRole === 'receptionist') &&
     ['confirmed_phone', 'paid_checked_in', 'resident_intake'].includes(appointment.status);
 
-  const appointmentDate = ensureDate(appointment.date);
-  const nowLocal = new Date();
-  const hasAppointmentTimePassed = appointmentDate.getTime() <= nowLocal.getTime();
-
-  const canMarkNoShow = canMarkNoShowBase && hasAppointmentTimePassed;
+  const canMarkNoShow = canMarkNoShowBase;
 
   const handlePaymentSubmit = (data: any) => {
     onRegisterPayment(appointment.id!, data.receiptNumber, data.amount);

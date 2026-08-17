@@ -65,7 +65,8 @@ interface CreateAppointmentModalProps {
   initialDate?: Date;
   onCreatePatientClick: () => void; 
   preSelectedPatientId?: string | null; 
-  existingAppointments?: Appointment[]; // Nuevo prop para validar conflictos
+  existingAppointments?: Appointment[];
+  isSaving?: boolean;
 }
 
 export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
@@ -77,7 +78,8 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
   initialDate,
   onCreatePatientClick,
   preSelectedPatientId,
-  existingAppointments = []
+  existingAppointments = [],
+  isSaving = false
 }) => {
   // DESACTIVACION TEMPORAL: enfermeria/residente fuera de flujo.
   // Cambiar a `true` cuando se quiera reactivar.
@@ -309,14 +311,15 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
     onSubmit(payload);
     reset();
   };
+  const normalizeSearch = (t: string) => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
   const filteredPatients = patientSearchTerm.trim()
     ? patients.filter(p => {
-        const term = patientSearchTerm.trim().toLowerCase();
-        const label = formatPatientLabel(p).toLowerCase();
-        return label.includes(term)
-          || (p.dpi ? String(p.dpi).toLowerCase().includes(term) : false)
-          || (p.billingCode ? String(p.billingCode).toLowerCase().includes(term) : false)
-          || (p.id ? String(p.id).toLowerCase().includes(term) : false);
+        const term = normalizeSearch(patientSearchTerm);
+        const label = normalizeSearch(formatPatientLabel(p));
+        const dpi = normalizeSearch(p.dpi || '');
+        const code = normalizeSearch(p.billingCode || '');
+        return label.includes(term) || dpi.includes(term) || code.includes(term)
+          || (p.id ? p.id.toLowerCase().includes(term) : false);
       })
     : patients;
   const displayPatients = patientSearchTerm.trim()
@@ -622,9 +625,10 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
             </button>
             <button 
               type="submit"
-              className="px-6 py-2 bg-brand-700 text-white hover:bg-brand-800 rounded-lg transition-colors font-medium shadow-lg shadow-brand-700/25"
+              disabled={isSaving}
+              className="px-6 py-2 bg-brand-700 text-white hover:bg-brand-800 rounded-lg transition-colors font-medium shadow-lg shadow-brand-700/25 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              Agendar Cita
+              {isSaving ? 'Agendando...' : 'Agendar Cita'}
             </button>
           </div>
 

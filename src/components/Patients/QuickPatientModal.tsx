@@ -377,13 +377,23 @@ export const QuickPatientModal: React.FC<QuickPatientModalProps> = ({ onClose, c
                         </div>
 
                         <div>
+                            <label className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-2 block flex items-center gap-2">
+                                <input type="checkbox" checked={!!form.isMinor} disabled={form.age && parseInt(form.age) >= 18}
+                                    onChange={e => setForm({ ...form, isMinor: e.target.checked, dpi: e.target.checked ? '000' : (form.dpi === '000' ? '' : form.dpi) })}
+                                    className="w-4 h-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500" />
+                                Menor de edad
+                            </label>
+                        </div>
+                        <div>
                             <label className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-2 block">DPI</label>
                             <input 
                                 className="w-full p-4 bg-white border border-slate-200 rounded-2xl font-mono font-bold outline-none focus:ring-2 focus:ring-brand-500 text-slate-900 text-base" 
                                 value={form.dpi}  
+                                disabled={!!form.isMinor}
                                 onChange={e => { const numeric = e.target.value.replace(/[^0-9]/g, ''); setForm({...form, dpi: numeric}); }} 
                                 placeholder="Solo números" inputMode="numeric"
                             />
+                            {form.isMinor && <p className="text-[10px] text-slate-400 mt-1">Menor de edad — DPI no requerido</p>}
                         </div>
                         <div>
                             <label className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-2 block">Código Facturación</label>
@@ -416,11 +426,13 @@ export const QuickPatientModal: React.FC<QuickPatientModalProps> = ({ onClose, c
                                         const numeric = e.target.value.replace(/[^0-9]/g, '');
                                         const birthDate = numeric ? calculateBirthDateFromAge(numeric) : '';
                                         const ageNum = numeric ? parseInt(numeric, 10) : undefined;
+                                        const isMinor = ageNum !== undefined && ageNum < 18;
                                         setForm((prev: any) => ({
                                             ...prev, 
                                             age: numeric, 
                                             birthDate,
-                                            dpi: ageNum !== undefined && ageNum < 18 ? '000' : prev.dpi
+                                            isMinor,
+                                            dpi: isMinor ? '000' : (prev.dpi === '000' ? '' : prev.dpi)
                                         }));
                                     }} 
                                     placeholder="0"
@@ -436,11 +448,13 @@ export const QuickPatientModal: React.FC<QuickPatientModalProps> = ({ onClose, c
                                         const birthDate = e.target.value;
                                         const ageStr = calculateAgeFromBirthDate(birthDate);
                                         const ageNum = ageStr ? parseInt(ageStr, 10) : undefined;
+                                        const isMinor = ageNum !== undefined && ageNum < 18;
                                         setForm((prev: any) => ({
                                             ...prev, 
                                             birthDate, 
                                             age: ageStr,
-                                            dpi: ageNum !== undefined && ageNum < 18 ? '000' : prev.dpi
+                                            isMinor,
+                                            dpi: isMinor ? '000' : (prev.dpi === '000' ? '' : prev.dpi)
                                         }));
                                     }} 
                                 />

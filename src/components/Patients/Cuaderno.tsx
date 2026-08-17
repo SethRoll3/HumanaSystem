@@ -26,7 +26,7 @@ export const Cuaderno: React.FC<CuadernoProps> = ({ patient, currentUser, showHe
             if (!patient?.id) return;
             setLoading(true);
             try {
-                const consultations = await patientService.getHistory(patient.id);
+                const consultations = await patientService.getHistory(patient.id, patient.fullName, patient.billingCode, patient.dpi);
                 setHistory(consultations);
             } catch (error) {
                 console.error("Error loading data for cuaderno", error);

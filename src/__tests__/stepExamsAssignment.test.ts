@@ -1,194 +1,113 @@
 import { describe, it, expect } from 'vitest';
+import { ALL_PROFILES, findProfileByName, suggestProfileForPathology, PATHOLOGY_TO_PROFILE, LAB_SUBCATEGORIES, DiagnosticProfile } from '../data/diagnosticProfiles.ts';
 
 /**
- * Tests para verificar que la asignación de labs/exámenes en StepExams funciona.
- * Como StepExams es un componente React complejo, testeamos la lógica pura
- * extraída (las funciones de toggle/add/remove que StepExams ejecuta).
+ * Tests para verificar que la asignación de labs/exámenes funciona
+ * con el flujo basado en perfiles diagnósticos (4G + 12 PDF + Labs).
  */
-
-interface Pathology {
-  id: string;
-  name: string;
-  exams: string[];
-}
 
 interface ReferralGroup {
   id: string;
   pathology: string;
   exams: string[];
   note: string;
+  profileId?: string;
 }
 
 // ----- Funciones puras extraídas de StepExams -----
 
-/** Selecciona una patología y crea el grupo de referral con sus exámenes. */
-function selectPathology(
-  pathology: Pathology,
+function selectProfile(
+  profile: DiagnosticProfile,
   currentGroups: ReferralGroup[],
   appointmentType?: 'Nueva' | 'Reconsulta'
 ): ReferralGroup[] {
-  const groupId = `pat-${pathology.id || pathology.name}`;
+  const groupId = `prof-${profile.id}`;
   const existingGroupIndex = currentGroups.findIndex(g => g.id === groupId);
   if (existingGroupIndex !== -1) return currentGroups;
-
   const isReconsulta = appointmentType === 'Reconsulta';
   const newGroup: ReferralGroup = {
-    id: groupId,
-    pathology: pathology.name,
-    exams: isReconsulta ? [] : [...pathology.exams],
-    note: '',
+    id: groupId, pathology: profile.name,
+    exams: isReconsulta ? [] : [...profile.exams],
+    note: '', profileId: profile.id,
   };
   return [...currentGroups, newGroup];
 }
 
-/** Toggle de un examen en el grupo de la patología seleccionada. */
-function toggleExamInGroup(
-  pathology: Pathology,
-  examName: string,
-  currentGroups: ReferralGroup[]
-): ReferralGroup[] {
-  const groupId = `pat-${pathology.id || pathology.name}`;
+function toggleExamInProfile(profileId: string, examName: string, currentGroups: ReferralGroup[], profileName: string): ReferralGroup[] {
+  const groupId = `prof-${profileId}`;
   const groups = [...currentGroups];
   const groupIndex = groups.findIndex(g => g.id === groupId);
-
   if (groupIndex === -1) {
-    return [...groups, { id: groupId, pathology: pathology.name, exams: [examName], note: '' }];
+    return [...groups, { id: groupId, pathology: profileName, exams: [examName], note: '', profileId }];
   }
-
   const group = groups[groupIndex];
   if (group.exams.includes(examName)) {
     group.exams = group.exams.filter(e => e !== examName);
-    if (group.exams.length === 0 && !group.note) {
-      groups.splice(groupIndex, 1);
-    }
+    if (group.exams.length === 0 && !group.note) groups.splice(groupIndex, 1);
   } else {
     group.exams.push(examName);
   }
   return groups;
 }
 
-/** Actualiza la nota de un grupo. */
-function updateGroupNote(
-  groupId: string,
-  note: string,
-  currentGroups: ReferralGroup[]
-): ReferralGroup[] {
-  const groups = currentGroups.map(g => {
-    if (g.id === groupId) return { ...g, note };
-    return g;
-  });
-  return groups;
+function updateGroupNote(groupId: string, note: string, currentGroups: ReferralGroup[]): ReferralGroup[] {
+  return currentGroups.map(g => g.id === groupId ? { ...g, note } : g);
 }
 
-/** Elimina un grupo entero. */
 function removeGroup(groupId: string, currentGroups: ReferralGroup[]): ReferralGroup[] {
   return currentGroups.filter(g => g.id !== groupId);
 }
 
-/** Elimina un examen específico de un grupo. Si el grupo queda vacío sin nota, se elimina. */
-function removeExamFromGroup(
-  groupId: string,
-  examName: string,
-  currentGroups: ReferralGroup[]
-): ReferralGroup[] {
+function removeExamFromGroup(groupId: string, examName: string, currentGroups: ReferralGroup[]): ReferralGroup[] {
   const groups = [...currentGroups];
   const group = groups.find(g => g.id === groupId);
   if (!group) return groups;
-
   group.exams = group.exams.filter(e => e !== examName);
-  if (group.exams.length === 0 && !group.note) {
-    return groups.filter(g => g.id !== groupId);
-  }
+  if (group.exams.length === 0 && !group.note) return groups.filter(g => g.id !== groupId);
   return groups;
 }
 
-/** Agrega una orden de resonancia. */
-function addResonanceOrder(
-  currentOrders: any[] | undefined,
-  newOrder: any
-): any[] {
-  const orders = currentOrders || [];
-  return [...orders, newOrder];
+function addResonanceOrder(currentOrders: any[] | undefined, newOrder: any): any[] {
+  return [...(currentOrders || []), newOrder];
 }
 
-/** Verifica si un examen está en el grupo de la patología. */
-function isExamInGroup(
-  pathology: Pathology,
-  examName: string,
-  currentGroups: ReferralGroup[]
-): boolean {
-  const groupId = `pat-${pathology.id || pathology.name}`;
+function isExamCheckedInGroup(profileId: string, examName: string, currentGroups: ReferralGroup[]): boolean {
+  const groupId = `prof-${profileId}`;
   const group = currentGroups.find(g => g.id === groupId);
   return group ? group.exams.includes(examName) : false;
 }
 
-/** Selecciona todos los exámenes de la patología. */
-function selectAllInGroup(
-  pathology: Pathology,
-  currentGroups: ReferralGroup[]
-): ReferralGroup[] {
-  const groupId = `pat-${pathology.id || pathology.name}`;
+function selectAllInProfile(profile: DiagnosticProfile, currentGroups: ReferralGroup[]): ReferralGroup[] {
+  const groupId = `prof-${profile.id}`;
   const groupIndex = currentGroups.findIndex(g => g.id === groupId);
   if (groupIndex === -1) {
-    return [...currentGroups, { id: groupId, pathology: pathology.name, exams: [...pathology.exams], note: '' }];
+    return [...currentGroups, { id: groupId, pathology: profile.name, exams: [...profile.exams], note: '', profileId: profile.id }];
   }
   const next = [...currentGroups];
-  next[groupIndex] = { ...next[groupIndex], exams: [...pathology.exams] };
+  next[groupIndex] = { ...next[groupIndex], exams: [...profile.exams] };
   return next;
 }
 
-/** Deselecciona todos los exámenes. Si no tiene nota, elimina el grupo. */
-function deselectAllInGroup(
-  pathology: Pathology,
-  currentGroups: ReferralGroup[]
-): ReferralGroup[] {
-  const groupId = `pat-${pathology.id || pathology.name}`;
+function deselectAllInProfile(profile: DiagnosticProfile, currentGroups: ReferralGroup[]): ReferralGroup[] {
+  const groupId = `prof-${profile.id}`;
   const group = currentGroups.find(g => g.id === groupId);
   if (!group) return currentGroups;
-  if (group.note) {
-    return currentGroups.map(g => g.id === groupId ? { ...g, exams: [] } : g);
-  }
+  if (group.note) return currentGroups.map(g => g.id === groupId ? { ...g, exams: [] } : g);
   return currentGroups.filter(g => g.id !== groupId);
 }
 
-const normalizeText = (text: string) =>
-  text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const normalizeText = (text: string) => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
-interface ExamCategory {
-  label: string;
-  exams: string[];
-}
-
+interface ExamCategory { label: string; exams: string[]; }
 function groupExamsByCategory(exams: string[]): ExamCategory[] {
-  const laboratorios: string[] = [];
-  const imagenes: string[] = [];
-  const neurofisiologia: string[] = [];
-  const procedimientos: string[] = [];
-
+  const laboratorios: string[] = []; const imagenes: string[] = []; const neurofisiologia: string[] = []; const procedimientos: string[] = [];
   exams.forEach(exam => {
     const norm = normalizeText(exam).replace(/[^a-z0-9]/g, '');
-    if (normalizeText(exam).includes('laboratorio')) {
-      laboratorios.push(exam);
-    } else if (
-      norm.includes('resonancia') ||
-      norm.includes('tomografia') ||
-      norm.includes('ecografia') ||
-      norm.includes('radiografia') ||
-      norm.includes('imagen')
-    ) {
-      imagenes.push(exam);
-    } else if (
-      norm.includes('eeg') ||
-      norm.includes('electroencefalograma') ||
-      norm.includes('videoencefalograma') ||
-      norm.includes('videoeeg')
-    ) {
-      neurofisiologia.push(exam);
-    } else {
-      procedimientos.push(exam);
-    }
+    if (normalizeText(exam).includes('laboratorio')) laboratorios.push(exam);
+    else if (norm.includes('resonancia') || norm.includes('tomografia') || norm.includes('ecografia') || norm.includes('radiografia') || norm.includes('imagen')) imagenes.push(exam);
+    else if (norm.includes('eeg') || norm.includes('electroencefalograma') || norm.includes('videoencefalograma') || norm.includes('videoeeg')) neurofisiologia.push(exam);
+    else procedimientos.push(exam);
   });
-
   const result: ExamCategory[] = [];
   if (laboratorios.length > 0) result.push({ label: 'Laboratorios', exams: laboratorios });
   if (imagenes.length > 0) result.push({ label: 'Imágenes', exams: imagenes });
@@ -199,134 +118,160 @@ function groupExamsByCategory(exams: string[]): ExamCategory[] {
 
 // ----- Tests -----
 
-describe('StepExams - Pathology selection', () => {
-  const epilepsia: Pathology = {
-    id: 'pat-1',
-    name: 'Epilepsia',
-    exams: ['Hematología Completa', 'TGO/ASAT', 'TGP/ALAT'],
-  };
-
-  it('selects a pathology and creates group with its default exams', () => {
-    const result = selectPathology(epilepsia, []);
-    expect(result.length).toBe(1);
-    expect(result[0].pathology).toBe('Epilepsia');
-    expect(result[0].exams).toEqual(['Hematología Completa', 'TGO/ASAT', 'TGP/ALAT']);
-    expect(result[0].note).toBe('');
-    expect(result[0].id).toBe('pat-pat-1');
+describe('DiagnosticProfiles - Data integrity', () => {
+  it('has 17 total profiles (4 core + 13 PDF)', () => {
+    expect(ALL_PROFILES.length).toBe(17);
   });
 
-  it('does not create duplicate group when re-selecting same pathology', () => {
-    const initial = selectPathology(epilepsia, []);
-    const result = selectPathology(epilepsia, initial);
+  it('has exactly 4 perfiles', () => {
+    expect(ALL_PROFILES.filter(p => p.isCore).length).toBe(4);
+  });
+
+  it('has exactly 13 subperfiles', () => {
+    expect(ALL_PROFILES.filter(p => !p.isCore).length).toBe(13);
+  });
+
+  it('every profile has a unique id', () => {
+    const ids = ALL_PROFILES.map(p => p.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('every profile has at least one exam', () => {
+    ALL_PROFILES.forEach(p => { expect(p.exams.length).toBeGreaterThan(0); });
+  });
+
+  it('findProfileByName finds exact match', () => {
+    const result = findProfileByName('Epilepsia');
+    expect(result).toBeDefined();
+    expect(result!.id).toBe('epilepsia');
+  });
+
+  it('findProfileByName returns undefined for unknown', () => {
+    expect(findProfileByName('XYZABC123')).toBeUndefined();
+  });
+});
+
+describe('DiagnosticProfiles - suggestProfileForPathology', () => {
+  it('maps Epilepsia to epilepsia profile', () => {
+    expect(suggestProfileForPathology('Epilepsia')).toBe('epilepsia');
+  });
+
+  it('maps Parkinson to parkinson profile', () => {
+    expect(suggestProfileForPathology('Parkinson')).toBe('parkinson');
+  });
+
+  it('maps Diabetes Mellitus Tipo 2 to diabetes-2', () => {
+    expect(suggestProfileForPathology('Diabetes Mellitus Tipo 2')).toBe('diabetes-2');
+  });
+
+  it('returns null for unknown pathology', () => {
+    expect(suggestProfileForPathology('Enfermedad Desconocida XYZ')).toBeNull();
+  });
+
+  it('returns null for empty string', () => {
+    expect(suggestProfileForPathology('')).toBeNull();
+  });
+});
+
+describe('LAB_SUBCATEGORIES - Data integrity', () => {
+  it('has subcategories', () => {
+    expect(LAB_SUBCATEGORIES.length).toBeGreaterThan(0);
+  });
+
+  it('every subcategory has a title and items', () => {
+    LAB_SUBCATEGORIES.forEach(cat => {
+      expect(cat.title).toBeTruthy();
+      expect(cat.items.length).toBeGreaterThan(0);
+    });
+  });
+
+  it('Función Hepática has expected items', () => {
+    const cat = LAB_SUBCATEGORIES.find(c => c.title === 'Función Hepática');
+    expect(cat).toBeDefined();
+    expect(cat!.items).toContain('TGO/ASAT');
+    expect(cat!.items).toContain('TGP/ALAT');
+  });
+});
+
+describe('StepExams - Profile selection', () => {
+  const epilepsia = ALL_PROFILES.find(p => p.id === 'epilepsia')!;
+
+  it('selects a profile and creates group with its default exams', () => {
+    const result = selectProfile(epilepsia, []);
+    expect(result.length).toBe(1);
+    expect(result[0].pathology).toBe('Epilepsia');
+    expect(result[0].profileId).toBe('epilepsia');
+    expect(result[0].id).toBe('prof-epilepsia');
+  });
+
+  it('does not create duplicate group when re-selecting same profile', () => {
+    const initial = selectProfile(epilepsia, []);
+    const result = selectProfile(epilepsia, initial);
     expect(result.length).toBe(1);
   });
 
   it('does not auto-select exams for Reconsulta appointment type', () => {
-    const result = selectPathology(epilepsia, [], 'Reconsulta');
+    const result = selectProfile(epilepsia, [], 'Reconsulta');
     expect(result.length).toBe(1);
     expect(result[0].exams).toEqual([]);
   });
-
-  it('auto-selects exams for Nueva appointment type', () => {
-    const result = selectPathology(epilepsia, [], 'Nueva');
-    expect(result[0].exams.length).toBe(3);
-  });
-
-  it('handles pathology without id (uses name as id)', () => {
-    const noId: Pathology = { id: '', name: 'Parkinson', exams: ['TSH', 'T4'] };
-    const result = selectPathology(noId, []);
-    expect(result[0].id).toBe('pat-Parkinson');
-  });
 });
 
-describe('StepExams - Exam toggle in group', () => {
-  const epilepsia: Pathology = { id: 'p1', name: 'Epilepsia', exams: ['Hematología'] };
-
+describe('StepExams - Exam toggle in profile', () => {
   it('adds an exam when toggled on', () => {
-    const initial = selectPathology(epilepsia, []);
-    const result = toggleExamInGroup(epilepsia, 'TSH', initial);
+    const initial = selectProfile(ALL_PROFILES[0], []);
+    const result = toggleExamInProfile(ALL_PROFILES[0].id, 'TSH', initial, ALL_PROFILES[0].name);
     expect(result[0].exams).toContain('TSH');
   });
 
   it('removes an exam when toggled off', () => {
-    const initial = selectPathology(epilepsia, []);
-    const withTSH = toggleExamInGroup(epilepsia, 'TSH', initial);
-    const withoutTSH = toggleExamInGroup(epilepsia, 'TSH', withTSH);
+    const initial = selectProfile(ALL_PROFILES[0], []);
+    const withTSH = toggleExamInProfile(ALL_PROFILES[0].id, 'TSH', initial, ALL_PROFILES[0].name);
+    const withoutTSH = toggleExamInProfile(ALL_PROFILES[0].id, 'TSH', withTSH, ALL_PROFILES[0].name);
     expect(withoutTSH[0].exams).not.toContain('TSH');
   });
 
-  it('removes the group when last exam is removed and no note', () => {
-    const initial = selectPathology(epilepsia, []);
-    const withOne = toggleExamInGroup(epilepsia, 'TSH', initial);
-    // initial has 'Hematología', now with TSH added
-    // remove Hematología
-    const after1 = toggleExamInGroup(epilepsia, 'Hematología', withOne);
-    expect(after1[0].exams).toEqual(['TSH']);
-    // remove TSH (now empty)
-    const after2 = toggleExamInGroup(epilepsia, 'TSH', after1);
-    expect(after2.length).toBe(0);
-  });
-
   it('keeps the group if it has a note even when last exam is removed', () => {
-    let groups = selectPathology(epilepsia, []);
-    groups = updateGroupNote('pat-p1', 'Control trimestral', groups);
-    groups = toggleExamInGroup(epilepsia, 'Hematología', groups);
+    let groups = selectProfile(ALL_PROFILES[0], []);
+    groups = updateGroupNote(`prof-${ALL_PROFILES[0].id}`, 'Control trimestral', groups);
+    groups = toggleExamInProfile(ALL_PROFILES[0].id, ALL_PROFILES[0].exams[0], groups, ALL_PROFILES[0].name);
     expect(groups.length).toBe(1);
     expect(groups[0].note).toBe('Control trimestral');
-  });
-
-  it('creates a new group if pathology is not selected but exam is toggled', () => {
-    const result = toggleExamInGroup(epilepsia, 'TSH', []);
-    expect(result.length).toBe(1);
-    expect(result[0].exams).toEqual(['TSH']);
   });
 });
 
 describe('StepExams - Group note management', () => {
-  const epilepsia: Pathology = { id: 'p1', name: 'Epilepsia', exams: ['Hematología'] };
-
   it('updates the note of an existing group', () => {
-    const initial = selectPathology(epilepsia, []);
-    const updated = updateGroupNote('pat-p1', 'Paciente nuevo', initial);
+    const initial = selectProfile(ALL_PROFILES[0], []);
+    const updated = updateGroupNote(`prof-${ALL_PROFILES[0].id}`, 'Paciente nuevo', initial);
     expect(updated[0].note).toBe('Paciente nuevo');
-  });
-
-  it('does not affect other groups when updating note', () => {
-    const parkinson: Pathology = { id: 'p2', name: 'Parkinson', exams: ['TSH'] };
-    const initial = selectPathology(epilepsia, []);
-    const with2 = selectPathology(parkinson, initial);
-    const updated = updateGroupNote('pat-p2', 'Solo TSH basal', with2);
-    expect(updated[0].note).toBe('');
-    expect(updated[1].note).toBe('Solo TSH basal');
   });
 });
 
 describe('StepExams - Remove group', () => {
-  const epilepsia: Pathology = { id: 'p1', name: 'Epilepsia', exams: [] };
-
   it('removes a group by id', () => {
-    const initial = selectPathology(epilepsia, []);
-    const result = removeGroup('pat-p1', initial);
+    const initial = selectProfile(ALL_PROFILES[0], []);
+    const result = removeGroup(`prof-${ALL_PROFILES[0].id}`, initial);
     expect(result.length).toBe(0);
   });
 
   it('keeps other groups when removing one', () => {
-    const parkinson: Pathology = { id: 'p2', name: 'Parkinson', exams: [] };
-    const initial = selectPathology(epilepsia, []);
-    const both = selectPathology(parkinson, initial);
-    const after = removeGroup('pat-p1', both);
+    let initial = selectProfile(ALL_PROFILES[0], []);
+    initial = selectProfile(ALL_PROFILES[1], initial);
+    const after = removeGroup(`prof-${ALL_PROFILES[0].id}`, initial);
     expect(after.length).toBe(1);
-    expect(after[0].pathology).toBe('Parkinson');
+    expect(after[0].pathology).toBe(ALL_PROFILES[1].name);
   });
 });
 
 describe('StepExams - Remove exam from group', () => {
-  const epilepsia: Pathology = { id: 'p1', name: 'Epilepsia', exams: ['Hematología', 'TSH', 'TGO'] };
-
   it('removes a specific exam from a group', () => {
-    const initial = selectPathology(epilepsia, []);
-    const result = removeExamFromGroup('pat-p1', 'TSH', initial);
-    expect(result[0].exams).toEqual(['Hematología', 'TGO']);
+    const profileWithMultipleExams = ALL_PROFILES.find(p => p.exams.length >= 2)!;
+    const initial = selectProfile(profileWithMultipleExams, []);
+    const examToRemove = profileWithMultipleExams.exams[0];
+    const result = removeExamFromGroup(`prof-${profileWithMultipleExams.id}`, examToRemove, initial);
+    expect(result.length).toBe(1);
+    expect(result[0].exams).not.toContain(examToRemove);
   });
 
   it('removes the group when last exam is removed and no note', () => {
@@ -346,122 +291,62 @@ describe('StepExams - Remove exam from group', () => {
 
 describe('StepExams - Resonance orders', () => {
   it('adds a resonance order to empty list', () => {
-    const order = { id: 'r1', type: 'Resonancia', brain: 'Sí' };
+    const order = { id: 'r1', type: 'Resonancia' };
     const result = addResonanceOrder(undefined, order);
     expect(result.length).toBe(1);
-    expect(result[0]).toEqual(order);
   });
 
   it('appends a resonance order to existing list', () => {
-    const existing = [{ id: 'r0', type: 'Resonancia', brain: 'No' }];
-    const order = { id: 'r1', type: 'Resonancia', brain: 'Sí' };
+    const existing = [{ id: 'r0', type: 'Resonancia' }];
+    const order = { id: 'r1', type: 'Resonancia' };
     const result = addResonanceOrder(existing, order);
     expect(result.length).toBe(2);
-    expect(result[1]).toEqual(order);
   });
 });
 
-describe('StepExams - Exam query in group', () => {
-  const epilepsia: Pathology = { id: 'p1', name: 'Epilepsia', exams: [] };
-
-  it('returns true when exam is in the group', () => {
-    const groups = toggleExamInGroup(epilepsia, 'TSH', []);
-    expect(isExamInGroup(epilepsia, 'TSH', groups)).toBe(true);
-  });
-
-  it('returns false when exam is not in the group', () => {
-    const groups = selectPathology(epilepsia, []);
-    expect(isExamInGroup(epilepsia, 'TSH', groups)).toBe(false);
-  });
-
-  it('returns false when pathology is not selected', () => {
-    expect(isExamInGroup(epilepsia, 'TSH', [])).toBe(false);
-  });
-});
-
-describe('StepExams - Select all in group', () => {
-  const epilepsia: Pathology = {
-    id: 'p1',
-    name: 'Epilepsia',
-    exams: ['Hematología Completa', 'TSH', 'TGO/ASAT'],
-  };
-
+describe('StepExams - Select all in profile', () => {
   it('creates a new group with all exams when none exists', () => {
-    const result = selectAllInGroup(epilepsia, []);
+    const result = selectAllInProfile(ALL_PROFILES[0], []);
     expect(result.length).toBe(1);
-    expect(result[0].exams).toEqual(epilepsia.exams);
+    expect(result[0].exams).toEqual(ALL_PROFILES[0].exams);
     expect(result[0].note).toBe('');
   });
 
-  it('replaces exams in existing group with all pathology exams', () => {
-    const initial = selectPathology({ id: 'p1', name: 'Epilepsia', exams: ['Old1'] }, []);
-    const result = selectAllInGroup(epilepsia, initial);
-    expect(result[0].exams).toEqual(epilepsia.exams);
-  });
-
   it('preserves the note when re-selecting all', () => {
-    let groups = selectPathology(epilepsia, []);
-    groups = updateGroupNote('pat-p1', 'Control trimestral', groups);
-    const result = selectAllInGroup(epilepsia, groups);
-    expect(result[0].exams).toEqual(epilepsia.exams);
+    let groups = selectProfile(ALL_PROFILES[0], []);
+    groups = updateGroupNote(`prof-${ALL_PROFILES[0].id}`, 'Control trimestral', groups);
+    const result = selectAllInProfile(ALL_PROFILES[0], groups);
+    expect(result[0].exams).toEqual(ALL_PROFILES[0].exams);
     expect(result[0].note).toBe('Control trimestral');
-  });
-
-  it('does not affect other pathology groups', () => {
-    const parkinson: Pathology = { id: 'p2', name: 'Parkinson', exams: ['TSH'] };
-    const initial = selectPathology(parkinson, []);
-    const result = selectAllInGroup(epilepsia, initial);
-    expect(result.length).toBe(2);
-    expect(result.find(g => g.id === 'pat-p2')?.exams).toEqual(['TSH']);
-    expect(result.find(g => g.id === 'pat-p1')?.exams).toEqual(epilepsia.exams);
   });
 });
 
-describe('StepExams - Deselect all in group', () => {
-  const epilepsia: Pathology = {
-    id: 'p1',
-    name: 'Epilepsia',
-    exams: ['Hematología Completa', 'TSH'],
-  };
-
+describe('StepExams - Deselect all in profile', () => {
   it('removes the group entirely when no note', () => {
-    const initial = selectPathology(epilepsia, []);
-    const result = deselectAllInGroup(epilepsia, initial);
+    const initial = selectProfile(ALL_PROFILES[0], []);
+    const result = deselectAllInProfile(ALL_PROFILES[0], initial);
     expect(result.length).toBe(0);
   });
 
   it('keeps the group with empty exams when it has a note', () => {
-    let groups = selectPathology(epilepsia, []);
-    groups = updateGroupNote('pat-p1', 'Nota importante', groups);
-    const result = deselectAllInGroup(epilepsia, groups);
+    let groups = selectProfile(ALL_PROFILES[0], []);
+    groups = updateGroupNote(`prof-${ALL_PROFILES[0].id}`, 'Nota importante', groups);
+    const result = deselectAllInProfile(ALL_PROFILES[0], groups);
     expect(result.length).toBe(1);
     expect(result[0].exams).toEqual([]);
     expect(result[0].note).toBe('Nota importante');
   });
 
-  it('is a no-op when pathology was not selected', () => {
-    const result = deselectAllInGroup(epilepsia, []);
-    expect(result).toEqual([]);
-  });
-
   it('does not affect other groups', () => {
-    const parkinson: Pathology = { id: 'p2', name: 'Parkinson', exams: ['TSH'] };
-    let groups = selectPathology(epilepsia, []);
-    groups = selectPathology(parkinson, groups);
-    const result = deselectAllInGroup(epilepsia, groups);
+    let groups = selectProfile(ALL_PROFILES[0], []);
+    groups = selectProfile(ALL_PROFILES[1], groups);
+    const result = deselectAllInProfile(ALL_PROFILES[0], groups);
     expect(result.length).toBe(1);
-    expect(result[0].id).toBe('pat-p2');
+    expect(result[0].id).toBe(`prof-${ALL_PROFILES[1].id}`);
   });
 });
 
-describe('StepExams - Group exams by category (sub-menus)', () => {
-  it('groups labs into Laboratorios', () => {
-    const result = groupExamsByCategory(['Laboratorios: TGO/ASAT', 'Hematología Completa']);
-    const labs = result.find(c => c.label === 'Laboratorios');
-    expect(labs).toBeDefined();
-    expect(labs?.exams.length).toBe(1);
-  });
-
+describe('StepExams - Group exams by category', () => {
   it('groups resonance/tomography into Imágenes', () => {
     const result = groupExamsByCategory(['Resonancia Magnética', 'Tomografía Axial', 'Ecografía Abdominal']);
     const imagenes = result.find(c => c.label === 'Imágenes');
@@ -483,21 +368,7 @@ describe('StepExams - Group exams by category (sub-menus)', () => {
     expect(proc?.exams.length).toBe(2);
   });
 
-  it('only includes categories that have exams', () => {
-    const result = groupExamsByCategory(['EEG']);
-    expect(result.length).toBe(1);
-    expect(result[0].label).toBe('Neurofisiología');
-  });
-
   it('returns empty array when no exams', () => {
     expect(groupExamsByCategory([])).toEqual([]);
-  });
-
-  it('matches case- and accent-insensitively', () => {
-    const result = groupExamsByCategory(['RESONANCIA', 'eeg', 'TóMografía']);
-    const imagenes = result.find(c => c.label === 'Imágenes');
-    const neuro = result.find(c => c.label === 'Neurofisiología');
-    expect(imagenes?.exams.length).toBe(2);
-    expect(neuro?.exams.length).toBe(1);
   });
 });

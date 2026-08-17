@@ -3,7 +3,7 @@ import { collection, query, getDocs, where, Timestamp, addDoc, serverTimestamp }
 import { db } from '../../firebase/config';
 import { logAuditAction } from '../../services/auditService';
 import { UserProfile, Patient } from '../../types';
-import { ShieldCheck, AlertTriangle, CheckCircle2, Loader2, Eye, Users as UsersIcon } from 'lucide-react';
+import { ShieldCheck, AlertTriangle, CheckCircle2, Loader2, Eye, Users as UsersIcon, XCircle, UserX } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { toast } from 'sonner';
 
@@ -96,7 +96,7 @@ export const DataQualityReport: React.FC<DataQualityReportProps> = ({ isOpen, on
                 const missing: string[] = [];
                 const missingResp: string[] = [];
 
-                if (!p.dpi) missing.push('DPI');
+                if (!p.dpi && !p.isMinor) missing.push('DPI');
                 if (!p.billingCode) missing.push('Código Facturación');
                 if (!p.phone) missing.push('Teléfono');
                 if (!p.gender) missing.push('Género');
@@ -270,7 +270,7 @@ export const DataQualityReport: React.FC<DataQualityReportProps> = ({ isOpen, on
                                     <h3 className="text-sm font-bold text-slate-500 uppercase tracking-widest mb-4 flex items-center gap-2">
                                         <UsersIcon className="w-4 h-4" /> Indicadores clave del día
                                     </h3>
-                                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                                    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
                                         <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 }} className="bg-white rounded-3xl border border-slate-200 shadow-sm p-4 text-center">
                                             <div className="w-10 h-10 bg-brand-50 rounded-full flex items-center justify-center mx-auto mb-3">
                                                 <UsersIcon className="w-5 h-5 text-brand-500" />
@@ -301,6 +301,22 @@ export const DataQualityReport: React.FC<DataQualityReportProps> = ({ isOpen, on
                                             </div>
                                             <div className="text-2xl font-bold text-emerald-600">{summary.arrivedToday}</div>
                                             <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Pacientes en Clínica</div>
+                                        </motion.div>
+
+                                        <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.5 }} className="bg-white rounded-3xl border border-slate-200 shadow-sm p-4 text-center">
+                                            <div className="w-10 h-10 bg-red-50 rounded-full flex items-center justify-center mx-auto mb-3">
+                                                <XCircle className="w-5 h-5 text-red-400" />
+                                            </div>
+                                            <div className="text-2xl font-bold text-red-500">{summary.cancelledToday}</div>
+                                            <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Canceladas</div>
+                                        </motion.div>
+
+                                        <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.6 }} className="bg-white rounded-3xl border border-slate-200 shadow-sm p-4 text-center">
+                                            <div className="w-10 h-10 bg-orange-50 rounded-full flex items-center justify-center mx-auto mb-3">
+                                                <UserX className="w-5 h-5 text-orange-400" />
+                                            </div>
+                                            <div className="text-2xl font-bold text-orange-500">{summary.noShowsToday}</div>
+                                            <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">No se presentaron</div>
                                         </motion.div>
                                     </div>
                                 </div>

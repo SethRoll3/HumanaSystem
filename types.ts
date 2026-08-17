@@ -35,6 +35,7 @@ export interface Patient {
   previousTreatmentDetail: any;
   id: string; // Firebase ID
   dpi?: string;
+  isMinor?: boolean;
   billingCode?: string; // "Código del sistema de facturación"
   
   fullName: string;
@@ -109,6 +110,13 @@ export interface PrescriptionItem {
   presentation?: string;
 }
 
+export interface PrescriptionGroup {
+  id: string;
+  title: string;
+  items: PrescriptionItem[];
+  notes: string;
+}
+
 // --- NEW PATHOLOGY STRUCTURE ---
 export interface Pathology {
   id?: string;
@@ -125,9 +133,10 @@ export interface Specialty {
 // --- UPDATED REFERRAL GROUP ---
 export interface ReferralGroup {
     id: string; // Unique ID for keying
-    pathology: string; // The selected pathology name
+    pathology: string; // The selected profile/pathology name (kept for backward compat)
     exams: string[];
     note?: string; // Specific note for this pathology
+    profileId?: string; // Diagnostic profile ID (new system)
 }
 
 // --- SPECIALTY REFERRAL ---
@@ -199,6 +208,7 @@ export interface Consultation {
   mentalHealthObservation?: string;
 
   prescription?: PrescriptionItem[];
+  prescriptionGroups?: PrescriptionGroup[];
   prescriptionNotes?: string; // New field for general prescription observations
   prescriptionNumber?: string;
   exams?: string[]; 

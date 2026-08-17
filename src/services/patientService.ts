@@ -21,10 +21,14 @@ const COLLECTION_NAME = 'patients';
 
 // --- FUNCIONES EXPORTADAS INDIVIDUALMENTE (Legacy Support) ---
 
+const normalizeText = (text: string): string =>
+    text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+
 export const searchPatients = async (searchTerm: string): Promise<Patient[]> => {
     if (!searchTerm) return [];
 
     const trimmed = searchTerm.trim();
+    const normalizedTerm = normalizeText(trimmed);
 
     // Opción A: Buscar por DPI (Exacto)
     const qDpi = query(collection(db, COLLECTION_NAME), where('dpi', '==', trimmed));
@@ -40,14 +44,13 @@ export const searchPatients = async (searchTerm: string): Promise<Patient[]> => 
         return snapCode.docs.map(doc => ({ ...(doc.data() as any), id: doc.id } as Patient));
     }
 
-    // Opción C: Buscar por nombre usando prefijo Firestore (primer apellido/palabra)
-    // Firestore soporta >= y < para buscar strings que empiezan con un prefijo
-    // Intentamos con el texto tal cual y también con primera letra mayúscula
-    const firstWord = trimmed.split(/\s+/)[0];
-    if (firstWord.length >= 2) {
-        const capitalizedWord = firstWord.charAt(0).toUpperCase() + firstWord.slice(1).toLowerCase();
-        const variants = [firstWord, capitalizedWord];
-        // Eliminar duplicados
+    // Opción C: Buscar por nombre usando prefijo Firestore (intenta con cada palabra del término)
+    const words = trimmed.split(/\s+/).filter(w => w.length >= 2);
+    const wordsToTry = words.length > 0 ? words : [trimmed];
+
+    for (const word of wordsToTry) {
+        const capitalizedWord = word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+        const variants = [word, capitalizedWord];
         const uniqueVariants = [...new Set(variants)];
 
         for (const variant of uniqueVariants) {
@@ -60,20 +63,22 @@ export const searchPatients = async (searchTerm: string): Promise<Patient[]> => 
             );
             const snapPrefix = await getDocs(qPrefix);
             if (!snapPrefix.empty) {
-                const lowerTerm = trimmed.toLowerCase();
                 const prefixResults = snapPrefix.docs
                     .map(doc => ({ ...(doc.data() as any), id: doc.id } as Patient))
-                    .filter(p => p.fullName?.toLowerCase().includes(lowerTerm));
+                    .filter(p => {
+                        const normalizedName = normalizeText(p.fullName || '');
+                        return normalizedName.includes(normalizedTerm)
+                            || normalizedTerm.split(/\s+/).every(w => normalizedName.includes(w));
+                    });
                 if (prefixResults.length > 0) return prefixResults;
             }
         }
     }
 
-    // Opción D: Fallback - recorrer TODA la base de datos sin límite de iteraciones
+    // Opción D: Fallback - recorrer TODA la base de datos
     const PAGE_SIZE = 5000;
     let allMatched: Patient[] = [];
     let lastSnap: DocumentSnapshot | null = null;
-    const lowerTerm = trimmed.toLowerCase();
 
     // eslint-disable-next-line no-constant-condition
     while (true) {
@@ -87,14 +92,15 @@ export const searchPatients = async (searchTerm: string): Promise<Patient[]> => 
         if (snapBatch.empty) break;
 
         const batchPatients = snapBatch.docs.map(doc => ({ ...(doc.data() as any), id: doc.id } as Patient));
-        const matched = batchPatients.filter(p =>
-            p.fullName?.toLowerCase().includes(lowerTerm) || p.id.includes(trimmed)
-        );
+        const matched = batchPatients.filter(p => {
+            const normalizedName = normalizeText(p.fullName || '');
+            return normalizedName.includes(normalizedTerm)
+                || normalizedTerm.split(/\s+/).every(w => normalizedName.includes(w))
+                || p.id.includes(trimmed);
+        });
         allMatched = [...allMatched, ...matched];
 
-        // Si el batch fue menor al límite, ya no hay más datos
         if (snapBatch.docs.length < PAGE_SIZE) break;
-
         lastSnap = snapBatch.docs[snapBatch.docs.length - 1];
     }
 
@@ -205,7 +211,7 @@ export const checkPatientDuplicates = async ({
         if (codeMatch) billingCodeMatch = codeMatch;
     }
 
-    if (trimmedDpi) {
+    if (trimmedDpi && trimmedDpi !== '000') {
         const dpiQuery = query(collection(db, COLLECTION_NAME), where('dpi', '==', trimmedDpi));
         const dpiSnap = await getDocs(dpiQuery);
         const dpiFound = dpiSnap.docs
@@ -250,39 +256,85 @@ export const deleteWaitingConsultation = async (consultationId: string) => {
     await deleteDoc(doc(db, 'consultations', consultationId));
 };
 
-export const getPatientConsultations = async (patientId: string): Promise<Consultation[]> => {
+export const getPatientConsultations = async (patientId: string, patientName?: string, patientBillingCode?: string, patientDpi?: string): Promise<Consultation[]> => {
     try {
-        const q = query(
-            collection(db, 'consultations'),
-            where('patientId', '==', patientId)
-        );
-        const snap = await getDocs(q);
-        const consultations = snap.docs
-            .map(doc => ({ ...(doc.data() as any), id: doc.id } as Consultation))
-            .filter(c => {
-                const hasStatus = c.status === 'finished' || c.status === 'delivered';
-                // La "ficha" se define por tener specialtyData (datos de especialidad)
-                const hasFicha = c.specialtyData && Object.keys(c.specialtyData).length > 0;
-                return hasStatus && hasFicha;
-            })
-            .sort((a, b) => a.date - b.date);
+        const consultationMap = new Map<string, Consultation>();
+        const appointmentMap = new Map<string, Appointment>();
+
+        // Strategy 1: Query by patientId
+        const q1 = query(collection(db, 'consultations'), where('patientId', '==', patientId));
+        const snap1 = await getDocs(q1);
+        snap1.docs.forEach(d => consultationMap.set(d.id, { ...(d.data() as any), id: d.id } as Consultation));
+
+        // Strategy 2: Query by patientName
+        if (patientName) {
+            const q2 = query(collection(db, 'consultations'), where('patientName', '==', patientName));
+            const snap2 = await getDocs(q2);
+            snap2.docs.forEach(d => {
+                if (!consultationMap.has(d.id)) consultationMap.set(d.id, { ...(d.data() as any), id: d.id } as Consultation);
+            });
+        }
+
+        // Strategy 3: Query by billingCode
+        if (patientBillingCode) {
+            const q3 = query(collection(db, 'consultations'), where('patientId', '==', patientBillingCode));
+            const snap3 = await getDocs(q3);
+            snap3.docs.forEach(d => {
+                if (!consultationMap.has(d.id)) consultationMap.set(d.id, { ...(d.data() as any), id: d.id } as Consultation);
+            });
+        }
+
+        // Strategy 4: Query by DPI
+        if (patientDpi && patientDpi !== '000') {
+            const q4 = query(collection(db, 'consultations'), where('patientId', '==', patientDpi));
+            const snap4 = await getDocs(q4);
+            snap4.docs.forEach(d => {
+                if (!consultationMap.has(d.id)) consultationMap.set(d.id, { ...(d.data() as any), id: d.id } as Consultation);
+            });
+        }
+
+        // Filter to finished/delivered only
+        const consultations = Array.from(consultationMap.values())
+            .filter(c => c.status === 'finished' || c.status === 'delivered');
 
         const consultationAppointmentIds = new Set(
             consultations.map(c => c.appointmentId).filter(Boolean) as string[]
         );
 
-        const apptQuery = query(
-            collection(db, 'appointments'),
-            where('patientId', '==', patientId)
-        );
-        const apptSnap = await getDocs(apptQuery);
-        const appointmentFichas = apptSnap.docs
-            .map(doc => ({ ...(doc.data() as any), id: doc.id } as Appointment))
+        // Same multi-strategy approach for appointments
+        const aq1 = query(collection(db, 'appointments'), where('patientId', '==', patientId));
+        const asnap1 = await getDocs(aq1);
+        asnap1.docs.forEach(d => appointmentMap.set(d.id, { ...(d.data() as any), id: d.id } as Appointment));
+
+        if (patientName) {
+            const aq2 = query(collection(db, 'appointments'), where('patientName', '==', patientName));
+            const asnap2 = await getDocs(aq2);
+            asnap2.docs.forEach(d => {
+                if (!appointmentMap.has(d.id)) appointmentMap.set(d.id, { ...(d.data() as any), id: d.id } as Appointment);
+            });
+        }
+
+        if (patientBillingCode) {
+            const aq3 = query(collection(db, 'appointments'), where('patientId', '==', patientBillingCode));
+            const asnap3 = await getDocs(aq3);
+            asnap3.docs.forEach(d => {
+                if (!appointmentMap.has(d.id)) appointmentMap.set(d.id, { ...(d.data() as any), id: d.id } as Appointment);
+            });
+        }
+
+        if (patientDpi && patientDpi !== '000') {
+            const aq4 = query(collection(db, 'appointments'), where('patientId', '==', patientDpi));
+            const asnap4 = await getDocs(aq4);
+            asnap4.docs.forEach(d => {
+                if (!appointmentMap.has(d.id)) appointmentMap.set(d.id, { ...(d.data() as any), id: d.id } as Appointment);
+            });
+        }
+
+        const appointmentFichas = Array.from(appointmentMap.values())
             .filter(appt => {
                 if (consultationAppointmentIds.has(appt.id || '')) return false;
                 if (['cancelled', 'no_show'].includes(appt.status)) return false;
-                const hasFicha = appt.residentSpecialtyData && Object.keys(appt.residentSpecialtyData).length > 0;
-                return appt.residentClinicalCompleted === true && hasFicha;
+                return appt.status === 'completed' || appt.status === 'in_progress';
             })
             .map(appt => {
                 const dateValue = appt.date as any;
@@ -293,16 +345,18 @@ export const getPatientConsultations = async (patientId: string): Promise<Consul
                         : new Date(dateValue).getTime();
                 return {
                     id: `appt_${appt.id}`,
-                    status: 'finished',
+                    status: 'finished' as const,
                     patientId: appt.patientId,
                     patientName: appt.patientName,
                     doctorId: appt.doctorId,
                     doctorName: appt.doctorName,
                     date: dateMs,
                     appointmentId: appt.id,
-                    specialtyData: appt.residentSpecialtyData,
+                    specialtyData: appt.residentSpecialtyData || {},
                     specialtyFormId: appt.residentSpecialtyFormId,
-                    specialtyFormName: appt.residentSpecialtyFormName
+                    specialtyFormName: appt.residentSpecialtyFormName,
+                    reason: appt.reason || '',
+                    reasonForConsultation: appt.reasonForConsultation || ''
                 } as Consultation;
             });
 
@@ -401,8 +455,8 @@ export const patientService = {
         return searchPatients(term);
     },
 
-    async getHistory(patientId: string) {
-        return getPatientConsultations(patientId);
+    async getHistory(patientId: string, patientName?: string, patientBillingCode?: string, patientDpi?: string) {
+        return getPatientConsultations(patientId, patientName, patientBillingCode, patientDpi);
     },
 
     async getImportantNotices(patientId: string) {

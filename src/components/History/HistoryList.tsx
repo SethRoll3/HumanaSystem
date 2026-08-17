@@ -1,12 +1,14 @@
 
 import * as React from 'react';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { ClipboardList, Search, FileCheck, Clock, Eye, ShieldAlert, Calendar, X } from 'lucide-react';
 import { collection, query, where, orderBy, limit, getDocs } from 'firebase/firestore';
 import { db } from '../../firebase/config.ts';
 import { Consultation, UserProfile } from '../../types.ts';
 import { toast } from 'sonner';
 import { motion } from 'framer-motion';
+
+const normalizeSearch = (t: string) => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
 
 interface HistoryListProps {
     user: UserProfile;
@@ -17,6 +19,8 @@ export const HistoryList: React.FC<HistoryListProps> = ({ user, onSelectConsulta
     const [consultations, setConsultations] = useState<Consultation[]>([]);
     const [loading, setLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
+    const [searchResults, setSearchResults] = useState<Consultation[] | null>(null);
+    const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
     
     // Filtros de fecha
     const [fromDate, setFromDate] = useState('');
@@ -78,6 +82,55 @@ export const HistoryList: React.FC<HistoryListProps> = ({ user, onSelectConsulta
         fetchHistory();
     }, [user.uid, isDoctor, isAdmin, isNurse, isReceptionist, hasAccess]);
 
+    // Debounced Firestore search by patientName when user types
+    useEffect(() => {
+        if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
+        const trimmed = searchTerm.trim();
+        if (!trimmed || trimmed.length < 2) {
+            setSearchResults(null);
+            return;
+        }
+        searchTimeoutRef.current = setTimeout(async () => {
+            try {
+                const term = trimmed;
+                // Range query: patientName >= term && patientName < term + high surrogate
+                const q = query(
+                    collection(db, 'consultations'),
+                    where('patientName', '>=', term),
+                    where('patientName', '<', term + '\uf8ff'),
+                    orderBy('patientName', 'asc'),
+                    orderBy('date', 'desc'),
+                    limit(100)
+                );
+                const snap = await getDocs(q);
+                const results = snap.docs
+                    .map(d => ({ id: d.id, ...(d.data() as object) } as Consultation))
+                    .filter(c => c.status === 'finished' || c.status === 'delivered');
+                setSearchResults(results);
+            } catch (e) {
+                // If compound index missing, fallback to simple name query
+                try {
+                    const q2 = query(
+                        collection(db, 'consultations'),
+                        where('patientName', '>=', trimmed),
+                        where('patientName', '<', trimmed + '\uf8ff'),
+                        limit(100)
+                    );
+                    const snap2 = await getDocs(q2);
+                    const results2 = snap2.docs
+                        .map(d => ({ id: d.id, ...(d.data() as object) } as Consultation))
+                        .filter(c => c.status === 'finished' || c.status === 'delivered')
+                        .sort((a, b) => b.date - a.date);
+                    setSearchResults(results2);
+                } catch (e2) {
+                    console.error('Search by patientName failed:', e2);
+                    setSearchResults([]);
+                }
+            }
+        }, 400);
+        return () => { if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current); };
+    }, [searchTerm]);
+
     // Helper para fecha GT
     const formatDateGT = (ts: number) => {
         return new Date(ts).toLocaleDateString('es-GT', {
@@ -108,10 +161,16 @@ export const HistoryList: React.FC<HistoryListProps> = ({ user, onSelectConsulta
     };
 
     // Client-side filtering for search and dates
-    const filteredConsultations = consultations.filter(c => {
+    const normalizedSearch = normalizeSearch(searchTerm);
+    // Merge base consultations with Firestore search results when searching
+    const baseConsultations = searchResults !== null
+        ? [...consultations, ...searchResults.filter(r => !consultations.some(c => c.id === r.id))]
+        : consultations;
+    const filteredConsultations = baseConsultations.filter(c => {
         // 1. Text Search (Patient or Doctor)
-        const matchesText = (c.patientName?.toLowerCase().includes(searchTerm.toLowerCase()) || 
-                             c.doctorName?.toLowerCase().includes(searchTerm.toLowerCase()));
+        const matchesText = normalizedSearch === '' 
+            || normalizeSearch(c.patientName || '').includes(normalizedSearch)
+            || normalizeSearch(c.doctorName || '').includes(normalizedSearch);
 
         if (!matchesText) return false;
 

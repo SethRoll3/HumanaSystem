@@ -12,7 +12,7 @@ import { collection, addDoc, doc, Timestamp, updateDoc, query, where, getDocs, D
 import { db } from '../firebase/config';
 import { motion, AnimatePresence } from 'framer-motion';
 
-import { Patient, Consultation, UserProfile, PrescriptionItem, ReferralGroup, SpecialtyReferral, Appointment, ResonanceOrder, EegOrder } from '../types.ts';
+import { Patient, Consultation, UserProfile, PrescriptionItem, PrescriptionGroup, ReferralGroup, SpecialtyReferral, Appointment, ResonanceOrder, EegOrder } from '../types.ts';
 import { MainLayout } from '../components/Layout/MainLayout';
 import { AdminPanel } from './AdminPanel';
 import { UserProfileSettings } from './UserProfileSettings';
@@ -38,6 +38,7 @@ import { AppointmentCalendar } from './AppointmentCalendar';
 import { DoctorDayScheduleDropdown } from '../components/Appointments/DoctorDayScheduleDropdown';
 
 import { DoctorScheduleAdmin } from '../components/Admin/DoctorScheduleManager';
+import { DataQualityReport } from '../components/Admin/DataQualityReport';
 import { getPatientByDPI, patientService } from '../services/patientService';
 import { appointmentService } from '../services/appointmentService';
 import { userService } from '../services/userService';
@@ -117,6 +118,7 @@ interface WizardFormValues {
   referralGroups: ReferralGroup[];
   specialtyReferrals: SpecialtyReferral[];
   prescription: PrescriptionItem[];
+  prescriptionGroups: PrescriptionGroup[];
   signature: any;
   followUpText: string;
   followUpRequestText?: string;
@@ -136,6 +138,9 @@ interface WizardFormValues {
   resonanceOrders?: ResonanceOrder[];
   eegOrders?: EegOrder[];
   autoSuggestedPathology?: string;
+  selectedProfileId?: string;
+  detectedPathology?: string;
+  autoSuggestedProfile?: string;
 }
 
 export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) => {
@@ -193,6 +198,10 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
   const [lastFinishedConsultation, setLastFinishedConsultation] = useState<Consultation | null>(null);
   const [lastFinishedPatient, setLastFinishedPatient] = useState<Patient | null>(null);
 
+  // ESTADO PARA MODAL DE CALIDAD DE DATOS
+  const [showQualityReport, setShowQualityReport] = useState(false);
+  const [isCreatingAppointment, setIsCreatingAppointment] = useState(false);
+
   // ESTADOS PARA CREAR CITA Y PACIENTE
   const [showCreateAppointmentModal, setShowCreateAppointmentModal] = useState(false);
   const [showQuickPatientModal, setShowQuickPatientModal] = useState(false); // Modal para crear paciente
@@ -234,7 +243,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
   };
 
   const methods = useForm<WizardFormValues>({
-    defaultValues: { diagnosis: '', signature: null, prescription: [], exams: [], referralGroups: [], specialtyReferrals: [], isReadyToFinish: false, followUpText: '', followUpRequestText: '', followUpDays: undefined, followUpEstimatedDate: undefined, followUpRequired: false, prescriptionNotes: '', importantNotices: '', emotionalEvaluationSelections: [], specialtyFormId: undefined, specialtyFormName: undefined, specialtyData: {}, resonanceOrders: undefined, eegOrders: undefined }
+    defaultValues: { diagnosis: '', signature: null, prescription: [], prescriptionGroups: [{ id: 'group-1', title: 'Receta', items: [], notes: '' }], exams: [], referralGroups: [], specialtyReferrals: [], isReadyToFinish: false, followUpText: '', followUpRequestText: '', followUpDays: undefined, followUpEstimatedDate: undefined, followUpRequired: false, prescriptionNotes: '', importantNotices: '', emotionalEvaluationSelections: [], specialtyFormId: undefined, specialtyFormName: undefined, specialtyData: {}, resonanceOrders: undefined, eegOrders: undefined, selectedProfileId: undefined, detectedPathology: undefined, autoSuggestedProfile: undefined }
   });
 
   const formValues = methods.watch();
@@ -295,6 +304,31 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
       localStorage.setItem(draftKey, JSON.stringify(formValues));
     }
   }, [formValues, currentConsultationId, step]);
+
+  // Quality Report Modal - auto-open at configured time for admins
+  useEffect(() => {
+    if (!isAdmin) return;
+    const checkQualityReportTime = async () => {
+      try {
+        const settings = await doctorScheduleService.getGlobalSettings();
+        const reportTime = settings.qualityReportTime || '16:00';
+        const [h, m] = reportTime.split(':').map(Number);
+        const now = new Date();
+        if (now.getHours() > h || (now.getHours() === h && now.getMinutes() >= m)) {
+          const today = now.toISOString().split('T')[0];
+          const lastReviewed = localStorage.getItem('qualityReport_lastReviewed');
+          if (lastReviewed !== today) {
+            setShowQualityReport(true);
+          }
+        }
+      } catch (e) {
+        console.error('Error checking quality report time:', e);
+      }
+    };
+    checkQualityReportTime();
+    const interval = setInterval(checkQualityReportTime, 60000);
+    return () => clearInterval(interval);
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!currentPatient) {
@@ -595,16 +629,15 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
   };
 
   const handleCreateAppointment = async (data: any) => {
+    setIsCreatingAppointment(true);
     try {
       await appointmentService.createAppointment({
         ...data,
-        // Temporal: toda cita pasa directo al doctor luego de pago.
-        // No eliminamos el campo para facilitar reactivacion futura.
         goToNurse: ENABLE_NURSE_RESIDENT_FLOW ? data.goToNurse : false,
         createdBy: user.uid
       });
       toast.success("Cita agendada correctamente");
-      fetchAgendaPage(isResident);
+      await fetchAgendaPage(isResident);
       setShowCreateAppointmentModal(false);
       setPreSelectedPatientId(null);
     } catch (error: any) {
@@ -613,6 +646,8 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
         ? error.message
         : "Ocurrió un error al agendar la cita.";
       toast.error(message);
+    } finally {
+      setIsCreatingAppointment(false);
     }
   };
 
@@ -620,6 +655,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     diagnosis: '',
     signature: null,
     prescription: [],
+    prescriptionGroups: [{ id: 'group-1', title: 'Receta', items: [], notes: '' }],
     exams: [],
     referralGroups: [],
     specialtyReferrals: [],
@@ -638,6 +674,9 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     resonanceOrders: undefined,
     eegOrders: undefined,
     autoSuggestedPathology: undefined,
+    selectedProfileId: undefined,
+    detectedPathology: undefined,
+    autoSuggestedProfile: undefined,
     ...overrides
   });
 
@@ -651,7 +690,8 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
   const areEegOrdersComplete = eegOrders.length === 0 || eegOrders.every((order: EegOrder) => isFilled(order.probableDiagnosis) && isFilled(order.duration));
   const hasIncompleteOrders = (resonanceOrders.length > 0 && !areResonanceOrdersComplete) || (eegOrders.length > 0 && !areEegOrdersComplete);
   const isFollowUpMissing = !isFilled(followUpRequestText);
-  const nextDisabled = (step === 2 && isFollowUpMissing) || (step === 3 && hasIncompleteOrders);
+  const isDiagnosisMissing = !isFilled(methods.watch('diagnosis'));
+  const nextDisabled = step === 2 && (isFollowUpMissing || isDiagnosisMissing);
 
   // --- NAVEGACIÓN Y HISTORIAL ---
 
@@ -1332,6 +1372,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                     // Logic already moved up
                   })} isSaving={isSaving} />} */}
 
+                {/* STEP 3 & 4 DESACTIVADOS TEMPORALMENTE — NO ELIMINAR
                 {step === 3 && (
                   <StepExams
                     userSpecialties={user.specialties || (user.specialty ? [user.specialty] : [])}
@@ -1345,7 +1386,6 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                     hasUnseenImportantNotices={hasUnseenImportantNotices}
                     isSaving={isSaving}
                     onFinish={methods.handleSubmit(async (d) => {
-                      // Lógica de guardado que estaba en StepPrescription, ahora se ejecuta desde el paso final
                       if (hasIncompleteOrders) {
                         toast.error('Complete todos los campos de las órdenes antes de finalizar.');
                         return;
@@ -1353,105 +1393,61 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                       setIsSaving(true);
                       try {
                         const consultationRef = doc(db, 'consultations', currentConsultationId!);
-
                         const raw = d as any;
                         const specialtyFormId = raw.specialtyFormId as string | undefined;
                         const rawSpecialtyData = (raw.specialtyData || {}) as Record<string, any>;
-
                         let filteredSpecialtyData: Record<string, any> = rawSpecialtyData;
                         let specialtyFormName: string | undefined = raw.specialtyFormName;
-
                         if (specialtyFormId) {
                           try {
                             const forms = await specialtyFormsService.getAll();
                             const activeForm = forms.find(f => f.id === specialtyFormId);
                             if (activeForm) {
-                              const allowedIds = activeForm.sections.flatMap(section =>
-                                section.fields.map(field => field.id)
-                              );
+                              const allowedIds = activeForm.sections.flatMap(section => section.fields.map(field => field.id));
                               const next: Record<string, any> = {};
-                              for (const id of allowedIds) {
-                                const value = rawSpecialtyData[id];
-                                next[id] = value ?? null;
-                              }
+                              for (const id of allowedIds) { const value = rawSpecialtyData[id]; next[id] = value ?? null; }
                               filteredSpecialtyData = next;
                               specialtyFormName = activeForm.name;
                             }
-                          } catch (err) {
-                            console.error("Error cargando fichas para filtrar specialtyData", err);
-                          }
+                          } catch (err) { console.error("Error cargando fichas para filtrar specialtyData", err); }
                         }
-
                         const { specialtyData, ...rest } = raw;
-
                         let finalNoPrescriptionReasonCategory = null;
                         if (rest.noPrescriptionReasonText?.trim() && (!rest.prescription || rest.prescription.length === 0)) {
                           try {
                             const { classifyNoPrescriptionReason } = await import('../services/geminiService.ts');
                             finalNoPrescriptionReasonCategory = await classifyNoPrescriptionReason(rest.noPrescriptionReasonText);
-                          } catch (e) {
-                            console.error("Error classifying no prescription reason", e);
-                            finalNoPrescriptionReasonCategory = "Otra razón no clasificada";
-                          }
-                        } else {
-                          rest.noPrescriptionReasonText = null;
-                        }
-
+                          } catch (e) { finalNoPrescriptionReasonCategory = "Otra razón no clasificada"; }
+                        } else { rest.noPrescriptionReasonText = null; }
+                        const groups: PrescriptionGroup[] = rest.prescriptionGroups || [];
+                        const allItems: PrescriptionItem[] = [];
+                        groups.forEach(g => { if (g.items) allItems.push(...g.items); });
+                        rest.prescription = allItems;
                         const finishedData: any = {
-                          status: 'finished' as const,
-                          ...rest,
+                          status: 'finished' as const, ...rest,
                           noPrescriptionReasonCategory: finalNoPrescriptionReasonCategory,
-                          specialtyFormId: specialtyFormId || null,
-                          specialtyFormName: specialtyFormName || null,
+                          specialtyFormId: specialtyFormId || null, specialtyFormName: specialtyFormName || null,
                           specialtyData: filteredSpecialtyData || {},
                           printedDocs: { prescription: false, labs: false, report: false, resonanceOrders: false, eegOrders: false }
                         };
-
                         if (Array.isArray(finishedData.prescription) && finishedData.prescription.length > 0) {
                           finishedData.prescriptionNumber = await generateUniquePrescriptionNumber();
-                        } else {
-                          finishedData.prescriptionNumber = null;
-                        }
-
-                        Object.keys(finishedData).forEach(key => {
-                          if (finishedData[key] === undefined) {
-                            finishedData[key] = null;
-                          }
-                        });
-
+                        } else { finishedData.prescriptionNumber = null; }
+                        Object.keys(finishedData).forEach(key => { if (finishedData[key] === undefined) finishedData[key] = null; });
                         await updateDoc(consultationRef, finishedData);
-
                         try {
                           const { createPrescriptionReviewsForConsultation } = await import('../services/prescriptionReviewService');
                           await createPrescriptionReviewsForConsultation({ ...finishedData, id: currentConsultationId } as any);
-                        } catch (reviewError) {
-                          console.warn('Could not create prescription reviews (non-blocking):', reviewError);
-                        }
-
+                        } catch (reviewError) { console.warn('Could not create prescription reviews:', reviewError); }
                         if (currentAppointmentId) {
-                          try {
-                            await appointmentService.completeAppointment(currentAppointmentId);
-                            setTodaysAppointments(prev => prev.map(a => a.id === currentAppointmentId ? { ...a, status: 'completed' } : a));
-                          } catch (err) {
-                            console.error("Error al marcar cita como completada", err);
-                          }
+                          try { await appointmentService.completeAppointment(currentAppointmentId); setTodaysAppointments(prev => prev.map(a => a.id === currentAppointmentId ? { ...a, status: 'completed' } : a)); }
+                          catch (err) { console.error("Error al marcar cita como completada", err); }
                         }
-
-                        const notificationPayload = {
-                          ...finishedData,
-                          patientName: currentPatient!.fullName,
-                          id: currentConsultationId
-                        } as Consultation;
+                        const notificationPayload = { ...finishedData, patientName: currentPatient!.fullName, id: currentConsultationId } as Consultation;
                         await notifyConsultationFinished(notificationPayload, user.name);
-
                         try {
                           if (finishedData.followUpRequired && finishedData.followUpDays && finishedData.followUpEstimatedDate) {
-                            await notifyReceptionFollowUp(
-                              { ...notificationPayload, followUpRequired: true } as Consultation,
-                              user.name,
-                              finishedData.followUpDays,
-                              new Date(finishedData.followUpEstimatedDate)
-                            );
+                            await notifyReceptionFollowUp({ ...notificationPayload, followUpRequired: true } as Consultation, user.name, finishedData.followUpDays, new Date(finishedData.followUpEstimatedDate));
                           } else {
                             const textSources: string[] = [];
                             if (finishedData.diagnosis) textSources.push(finishedData.diagnosis);
@@ -1459,115 +1455,127 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                             if (finishedData.prescriptionNotes) textSources.push(finishedData.prescriptionNotes);
                             if (finishedData.followUpRequestText) textSources.push(finishedData.followUpRequestText);
                             const combinedText = textSources.join('\n\n');
-
                             if (combinedText.trim().length > 0) {
                               const { analyzeFollowUpIntent } = await import('../services/geminiService.ts');
                               const analysis = await analyzeFollowUpIntent(combinedText);
                               if (analysis.hasFollowUp && analysis.days && analysis.days > 0) {
                                 const baseDate = new Date(finishedData.date || Date.now());
                                 const followUpDate = new Date(baseDate.getTime() + analysis.days * 24 * 60 * 60 * 1000);
-                                await notifyReceptionFollowUp(
-                                  { ...notificationPayload, followUpRequired: true } as Consultation,
-                                  user.name,
-                                  analysis.days,
-                                  followUpDate
-                                );
+                                await notifyReceptionFollowUp({ ...notificationPayload, followUpRequired: true } as Consultation, user.name, analysis.days, followUpDate);
                               }
                             }
                           }
-                        } catch (aiError) {
-                          console.error("Follow-up analysis error", aiError);
-                        }
-
+                        } catch (aiError) { console.error("Follow-up analysis error", aiError); }
                         setLastFinishedConsultation({ ...finishedData, patientName: currentPatient!.fullName } as Consultation);
                         setLastFinishedPatient(currentPatient);
-                        setCurrentPatient(null);
-                        setCurrentConsultationType(undefined);
-                        setCurrentModality(undefined);
-                        setCurrentAppointmentId(null);
-                        setStep(0);
-                        methods.reset();
-                        setShowSuccessModal(true);
-
+                        setCurrentPatient(null); setCurrentConsultationType(undefined); setCurrentModality(undefined);
+                        setCurrentAppointmentId(null); setStep(0); methods.reset(); setShowSuccessModal(true);
                         fetchAgendaPage(isResident);
-
                       } catch (e) {
                         console.error("Error CRÍTICO al guardar consulta:", e);
-                        if (e && typeof e === 'object' && 'code' in e) {
-                          toast.error(`Error de base de datos: ${(e as any).code}`);
-                        } else if (e instanceof Error) {
-                          toast.error(`Error: ${e.message}`);
-                        } else {
-                          toast.error("Error al guardar (revise consola).");
-                        }
+                        if (e && typeof e === 'object' && 'code' in e) toast.error(`Error de base de datos: ${(e as any).code}`);
+                        else if (e instanceof Error) toast.error(`Error: ${e.message}`);
+                        else toast.error("Error al guardar (revise consola).");
                       } finally { setIsSaving(false); }
                     })}
                   />
                 )}
+                FIN STEP 3 & 4 DESACTIVADOS */}
 
-                {/* Navegación de múltiples pasos */}
+                {/* Navegación */}
                 {nextDisabled && (
                   <p className="mb-3 text-xs font-bold text-red-600">
+                    {step === 2 && isDiagnosisMissing && 'Debe completar el diagnóstico médico para continuar. '}
                     {step === 2 && isFollowUpMissing && 'Debe completar la reconsulta para continuar.'}
-                    {step === 3 && hasIncompleteOrders && 'Complete todos los campos de las órdenes para continuar.'}
                   </p>
                 )}
                 <div className="mt-4 flex justify-between gap-4">
                   <button onClick={() => {
-                    if (step === 2) {
-                      setCurrentPatient(null);
-                      setCurrentConsultationType(undefined);
-                      setCurrentModality(undefined);
-                    } else {
-                      setStep(s => s - 1);
-                    }
-                  }} className="px-6 py-2 border rounded-xl font-bold hover:bg-slate-50 transition">Atrás</button>
-                  {step < 4 && (
-                    <button
-                      onClick={() => {
-                        // Step 2 → 3: Validar diagnóstico obligatorio
-                        if (step === 2) {
-                          const diagnosis = methods.getValues('diagnosis');
-                          if (!diagnosis?.trim()) {
-                            toast.error('Ingrese el diagnóstico antes de continuar.');
-                            return;
-                          }
-                        }
-                        // Si va de step 3 a 4 y NO hay examenes, pedir confirmación
-                        if (step === 3) {
-                          const hasExams =
-                            (methods.getValues('referralGroups')?.length || 0) > 0 ||
-                            !!methods.getValues('otherExams')?.trim() ||
-                            (methods.getValues('resonanceOrders')?.length || 0) > 0 ||
-                            (methods.getValues('eegOrders')?.length || 0) > 0 ||
-                            !!methods.getValues('referralNote')?.trim();
-                          if (!hasExams) {
-                            if (!window.confirm('No se ha seleccionado ningún examen. ¿Continuar sin laboratorios?')) {
-                              return;
-                            }
-                          }
-                        }
-                        setStep(s => s + 1);
-                        setIsCuadernoExpanded(false);
-                      }}
-                      disabled={nextDisabled}
-                      className="px-8 py-2 bg-brand-600 text-white rounded-xl font-bold hover:bg-brand-700 shadow-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      Siguiente
-                    </button>
-                  )}
-                </div>
-
-                {/* BOTÓN ATRÁS SIMPLIFICADO PARA SALIR DE LA CONSULTA */}
-                <div className="mt-4 flex justify-start">
-                  <button onClick={() => {
                     setCurrentPatient(null);
                     setCurrentConsultationType(undefined);
                     setCurrentModality(undefined);
-                    setStep(0);
-                  }} className="px-6 py-2 border rounded-xl font-bold hover:bg-slate-50 transition text-slate-500">
-                    Cancelar / Salir
-                  </button>
+                  }} className="px-6 py-2 border rounded-xl font-bold hover:bg-slate-50 transition">Cancelar / Salir</button>
+                  {step === 2 && (
+                    <button
+                      onClick={methods.handleSubmit(async (d) => {
+                        setIsSaving(true);
+                        try {
+                          const consultationRef = doc(db, 'consultations', currentConsultationId!);
+                          const raw = d as any;
+                          const { specialtyData, ...rest } = raw;
+                          let finalNoPrescriptionReasonCategory = null;
+                          if (rest.noPrescriptionReasonText?.trim() && (!rest.prescription || rest.prescription.length === 0)) {
+                            try {
+                              const { classifyNoPrescriptionReason } = await import('../services/geminiService.ts');
+                              finalNoPrescriptionReasonCategory = await classifyNoPrescriptionReason(rest.noPrescriptionReasonText);
+                            } catch (e) { finalNoPrescriptionReasonCategory = "Otra razón no clasificada"; }
+                          } else { rest.noPrescriptionReasonText = null; }
+                          const groups: PrescriptionGroup[] = rest.prescriptionGroups || [];
+                          const allItems: PrescriptionItem[] = [];
+                          groups.forEach(g => { if (g.items) allItems.push(...g.items); });
+                          rest.prescription = allItems;
+                          const finishedData: any = {
+                            status: 'finished' as const, ...rest,
+                            noPrescriptionReasonCategory: finalNoPrescriptionReasonCategory,
+                            specialtyFormId: rest.specialtyFormId || null,
+                            specialtyFormName: rest.specialtyFormName || null,
+                            specialtyData: rest.specialtyData || {},
+                            printedDocs: { prescription: false, labs: false, report: false, resonanceOrders: false, eegOrders: false }
+                          };
+                          if (Array.isArray(finishedData.prescription) && finishedData.prescription.length > 0) {
+                            finishedData.prescriptionNumber = await generateUniquePrescriptionNumber();
+                          } else { finishedData.prescriptionNumber = null; }
+                          Object.keys(finishedData).forEach(key => { if (finishedData[key] === undefined) finishedData[key] = null; });
+                          await updateDoc(consultationRef, finishedData);
+                          try {
+                            const { createPrescriptionReviewsForConsultation } = await import('../services/prescriptionReviewService');
+                            await createPrescriptionReviewsForConsultation({ ...finishedData, id: currentConsultationId } as any);
+                          } catch (reviewError) { console.warn('Could not create prescription reviews:', reviewError); }
+                          if (currentAppointmentId) {
+                            try { await appointmentService.completeAppointment(currentAppointmentId); setTodaysAppointments(prev => prev.map(a => a.id === currentAppointmentId ? { ...a, status: 'completed' } : a)); }
+                            catch (err) { console.error("Error al marcar cita como completada", err); }
+                          }
+                          const notificationPayload = { ...finishedData, patientName: currentPatient!.fullName, id: currentConsultationId } as Consultation;
+                          await notifyConsultationFinished(notificationPayload, user.name);
+                          try {
+                            if (finishedData.followUpRequired && finishedData.followUpDays && finishedData.followUpEstimatedDate) {
+                              await notifyReceptionFollowUp({ ...notificationPayload, followUpRequired: true } as Consultation, user.name, finishedData.followUpDays, new Date(finishedData.followUpEstimatedDate));
+                            } else {
+                              const textSources: string[] = [];
+                              if (finishedData.diagnosis) textSources.push(finishedData.diagnosis);
+                              if (finishedData.followUpText) textSources.push(finishedData.followUpText);
+                              if (finishedData.prescriptionNotes) textSources.push(finishedData.prescriptionNotes);
+                              if (finishedData.followUpRequestText) textSources.push(finishedData.followUpRequestText);
+                              const combinedText = textSources.join('\n\n');
+                              if (combinedText.trim().length > 0) {
+                                const { analyzeFollowUpIntent } = await import('../services/geminiService.ts');
+                                const analysis = await analyzeFollowUpIntent(combinedText);
+                                if (analysis.hasFollowUp && analysis.days && analysis.days > 0) {
+                                  const baseDate = new Date(finishedData.date || Date.now());
+                                  const followUpDate = new Date(baseDate.getTime() + analysis.days * 24 * 60 * 60 * 1000);
+                                  await notifyReceptionFollowUp({ ...notificationPayload, followUpRequired: true } as Consultation, user.name, analysis.days, followUpDate);
+                                }
+                              }
+                            }
+                          } catch (aiError) { console.error("Follow-up analysis error", aiError); }
+                          setLastFinishedConsultation({ ...finishedData, patientName: currentPatient!.fullName } as Consultation);
+                          setLastFinishedPatient(currentPatient);
+                          setCurrentPatient(null); setCurrentConsultationType(undefined); setCurrentModality(undefined);
+                          setCurrentAppointmentId(null); setStep(0); methods.reset(); setShowSuccessModal(true);
+                          fetchAgendaPage(isResident);
+                        } catch (e) {
+                          console.error("Error CRÍTICO al guardar consulta:", e);
+                          if (e && typeof e === 'object' && 'code' in e) toast.error(`Error de base de datos: ${(e as any).code}`);
+                          else if (e instanceof Error) toast.error(`Error: ${e.message}`);
+                          else toast.error("Error al guardar (revise consola).");
+                        } finally { setIsSaving(false); }
+                      })}
+                      disabled={nextDisabled || isSaving}
+                      className="px-8 py-3 bg-emerald-600 text-white rounded-xl font-bold text-lg hover:bg-emerald-700 shadow-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+                    >
+                      {isSaving ? 'Guardando...' : 'Finalizar Consulta'}
+                    </button>
+                  )}
                 </div>
               </motion.div>
             </FormProvider>
@@ -1698,6 +1706,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
         }}
         preSelectedPatientId={preSelectedPatientId}
         existingAppointments={todaysAppointments}
+        isSaving={isCreatingAppointment}
       />
 
       <AnimatePresence>
@@ -1755,6 +1764,18 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
           </div>
         )}
       </AnimatePresence>
+
+      {/* MODAL DE CALIDAD DE DATOS */}
+      <DataQualityReport
+        isOpen={showQualityReport}
+        onConfirm={() => {
+          setShowQualityReport(false);
+          const today = new Date().toISOString().split('T')[0];
+          localStorage.setItem('qualityReport_lastReviewed', today);
+          localStorage.setItem('qualityReport_lastReviewedBy', user.email || user.name);
+        }}
+        currentUser={user}
+      />
 
       <AnimatePresence>
         {showDeliveryOverrideModal && (

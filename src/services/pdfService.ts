@@ -714,55 +714,65 @@ export const generatePrescriptionPDF = async (
         currentY += 8;
     }
 
-    if (consultation.prescription && consultation.prescription.length > 0) {
-        const tableBody = consultation.prescription.map(item => {
+    // Helper to render a prescription items table
+    const renderPrescriptionTable = (items: any[], startY: number): number => {
+        if (!items || items.length === 0 || !autoTable) return startY;
+        const tableBody = items.map(item => {
             let qtyDisplay = item.quantity.toString();
             if (item.units_per_box && item.units_per_box > 1) {
                 const boxes = item.quantity / item.units_per_box;
-                qtyDisplay = boxes >= 1 
-                    ? (boxes % 1 === 0 ? `${boxes} Cajas` : `${boxes.toFixed(1)} Cajas`) 
+                qtyDisplay = boxes >= 1
+                    ? (boxes % 1 === 0 ? `${boxes} Cajas` : `${boxes.toFixed(1)} Cajas`)
                     : `${item.quantity} Unid.`;
             } else {
                 qtyDisplay = `${item.quantity} Unid.`;
             }
-
             return [item.name, qtyDisplay, item.dosage];
         });
-
-        if (autoTable) {
-            autoTable(doc, {
-                startY: currentY,
-                head: [['MEDICAMENTO', 'CANTIDAD', 'INDICACIONES / DOSIS']], 
-                body: tableBody,
-                theme: 'striped', // Striped is better for reading lists
-                margin: { left: 14, right: 14 },
-                tableWidth: 182, 
-                styles: {
-                    fontSize: 10,
-                    cellPadding: 6,
-                    textColor: COLORS.TEXT_DARK,
-                    valign: 'middle',
-                },
-                headStyles: { 
-                    fillColor: [226, 232, 240],
-                    textColor: COLORS.PRIMARY,
-                    fontStyle: 'bold',
-                    fontSize: 9,
-                    halign: 'left',
-                    cellPadding: 8
-                },
-                columnStyles: {
-                    0: { cellWidth: 60, fontStyle: 'bold' }, 
-                    1: { cellWidth: 40, halign: 'center' }, 
-                    2: { cellWidth: 82 } 
-                },
-                alternateRowStyles: {
-                    fillColor: COLORS.BG_LIGHT
-                }
-            });
-        }
+        autoTable(doc, {
+            startY,
+            head: [['MEDICAMENTO', 'CANTIDAD', 'INDICACIONES / DOSIS']],
+            body: tableBody,
+            theme: 'striped',
+            margin: { left: 14, right: 14 },
+            tableWidth: 182,
+            styles: { fontSize: 10, cellPadding: 6, textColor: COLORS.TEXT_DARK, valign: 'middle' },
+            headStyles: { fillColor: [226, 232, 240], textColor: COLORS.PRIMARY, fontStyle: 'bold', fontSize: 9, halign: 'left', cellPadding: 8 },
+            columnStyles: { 0: { cellWidth: 60, fontStyle: 'bold' }, 1: { cellWidth: 40, halign: 'center' }, 2: { cellWidth: 82 } },
+            alternateRowStyles: { fillColor: COLORS.BG_LIGHT }
+        });
         // @ts-ignore
-        currentY = (doc.lastAutoTable?.finalY || currentY) + 15;
+        return (doc.lastAutoTable?.finalY || startY) + 10;
+    };
+
+    // Render prescription groups or fallback to flat prescription
+    const groups = consultation.prescriptionGroups || [];
+    const hasGroups = groups.length > 0 && groups.some(g => g.items && g.items.length > 0);
+
+    if (hasGroups) {
+        for (const group of groups) {
+            if (!group.items || group.items.length === 0) continue;
+            // Group title
+            if (group.title) {
+                doc.setFontSize(11);
+                doc.setFont("helvetica", "bold");
+                doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
+                doc.text(group.title, 14, currentY);
+                currentY += 7;
+            }
+            currentY = renderPrescriptionTable(group.items, currentY);
+            // Group notes
+            if (group.notes && group.notes.trim()) {
+                doc.setFontSize(9);
+                doc.setFont("helvetica", "italic");
+                doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
+                const splitGroupNotes = doc.splitTextToSize(group.notes, 168);
+                doc.text(splitGroupNotes, 14, currentY);
+                currentY += splitGroupNotes.length * 4 + 6;
+            }
+        }
+    } else if (consultation.prescription && consultation.prescription.length > 0) {
+        currentY = renderPrescriptionTable(consultation.prescription, currentY);
     }
 
     if (consultation.prescriptionNotes && consultation.prescriptionNotes.trim().length > 0) {
