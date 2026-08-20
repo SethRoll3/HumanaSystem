@@ -15,7 +15,7 @@ interface ConsultationDetailProps {
     receptionistName: string;
   user: UserProfile;
   onBack: () => void;
-  onPrint: (type: 'prescription' | 'labs' | 'report' | 'full_ficha' | 'resonance_orders' | 'eeg_orders') => void;
+  onPrint: (type: 'prescription' | 'labs' | 'report' | 'full_ficha' | 'resonance_orders' | 'eeg_orders' | 'medical_note') => void;
     onDeliver: () => void;
     isSaving: boolean;
     onUpdate?: (updated: Consultation) => void;
@@ -692,6 +692,17 @@ export const ConsultationDetail: React.FC<ConsultationDetailProps> = ({
                                 {isDoctor && !isNurseOrAdmin ? 'Ver Ficha Completa' : 'Imprimir Ficha Completa'}
                             </span>
                             {consultation.printedDocs?.fullFicha && <span className="text-[10px] mt-1 font-bold uppercase tracking-wider flex items-center gap-1"><CheckCircle className="w-3 h-3"/> Impreso</span>}
+                        </button>
+
+                        <button 
+                            onClick={() => onPrint('medical_note')} 
+                            className={`flex flex-col items-center justify-center p-6 rounded-2xl border-2 transition-all group ${consultation.printedDocs?.medicalNote ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-white border-slate-200 text-slate-600 hover:border-blue-300 hover:shadow-lg'}`}
+                        >
+                            <FileText className={`w-8 h-8 mb-3 ${consultation.printedDocs?.medicalNote ? 'text-blue-600' : 'text-slate-400 group-hover:text-blue-500'}`} />
+                            <span className="font-bold text-sm">
+                                {isDoctor && !isNurseOrAdmin ? 'Ver Nota Médica' : 'Imprimir Nota Médica'}
+                            </span>
+                            {consultation.printedDocs?.medicalNote && <span className="text-[10px] mt-1 font-bold uppercase tracking-wider flex items-center gap-1"><CheckCircle className="w-3 h-3"/> Impreso</span>}
                         </button>
 
                         {/* Botón de Entrega (SOLO ENFERMERÍA/ADMIN/RECEPCIÓN) */}

@@ -745,13 +745,45 @@ export const generatePrescriptionPDF = async (
         return (doc.lastAutoTable?.finalY || startY) + 10;
     };
 
+    // Helper to draw header + patient info + title on current page
+    const drawRecipeHeader = () => {
+        drawWatermark(doc);
+        drawHeader(doc, doctor, consultation);
+        drawPatientInfo(doc, patient, consultation);
+        doc.setFontSize(16);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
+        doc.text("RECETA MÉDICA", 105, 75, { align: 'center' });
+        doc.setFontSize(11);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
+        doc.text(`No. ${consultation.prescriptionNumber || 'Pendiente'}`, 14, 75);
+        let y = 87;
+        doc.setFontSize(10);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
+        if (consultation.followUpEstimatedDate) {
+            const followUpDateText = new Date(consultation.followUpEstimatedDate).toLocaleDateString('es-GT');
+            doc.text(`Próximo control (fecha aproximada): ${followUpDateText}${consultation.followUpDays ? ` (aprox. ${consultation.followUpDays} días)` : ''}`, 14, y);
+            y += 8;
+        }
+        return y;
+    };
+
     // Render prescription groups or fallback to flat prescription
     const groups = consultation.prescriptionGroups || [];
     const hasGroups = groups.length > 0 && groups.some(g => g.items && g.items.length > 0);
 
     if (hasGroups) {
-        for (const group of groups) {
-            if (!group.items || group.items.length === 0) continue;
+        const activeGroups = groups.filter(g => g.items && g.items.length > 0);
+        for (let i = 0; i < activeGroups.length; i++) {
+            const group = activeGroups[i];
+            // New page for each group after the first
+            if (i > 0) {
+                doc.addPage();
+            }
+            // Draw header/patient/title on every page
+            currentY = drawRecipeHeader();
             // Group title
             if (group.title) {
                 doc.setFontSize(11);
@@ -760,6 +792,7 @@ export const generatePrescriptionPDF = async (
                 doc.text(group.title, 14, currentY);
                 currentY += 7;
             }
+            // Table
             currentY = renderPrescriptionTable(group.items, currentY);
             // Group notes
             if (group.notes && group.notes.trim()) {
@@ -770,52 +803,141 @@ export const generatePrescriptionPDF = async (
                 doc.text(splitGroupNotes, 14, currentY);
                 currentY += splitGroupNotes.length * 4 + 6;
             }
+            // Observations box on last page
+            if (i === activeGroups.length - 1 && consultation.prescriptionNotes && consultation.prescriptionNotes.trim().length > 0) {
+                const splitNotes = doc.splitTextToSize(consultation.prescriptionNotes, 168);
+                const boxPadding = 6;
+                const titleHeight = 8;
+                const textHeight = splitNotes.length * 5;
+                const boxHeight = titleHeight + textHeight + boxPadding * 2 + 4;
+                const boxX = 14;
+                const boxW = 182;
+                doc.setDrawColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
+                doc.setLineWidth(0.6);
+                doc.rect(boxX, currentY, boxW, boxHeight);
+                doc.setFontSize(9);
+                doc.setFont("helvetica", "bold");
+                doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
+                doc.text("OBSERVACIONES", boxX + boxPadding, currentY + boxPadding + 4);
+                doc.setLineWidth(0.3);
+                doc.line(boxX + boxPadding, currentY + boxPadding + titleHeight, boxX + boxW - boxPadding, currentY + boxPadding + titleHeight);
+                doc.setFontSize(10);
+                doc.setFont("helvetica", "normal");
+                doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
+                doc.text(splitNotes, boxX + boxPadding, currentY + boxPadding + titleHeight + 6);
+                currentY += boxHeight + 10;
+            }
+            // Signature on each page
+            await drawSignature(doc, currentY, doctor, consultation);
         }
     } else if (consultation.prescription && consultation.prescription.length > 0) {
         currentY = renderPrescriptionTable(consultation.prescription, currentY);
+        if (consultation.prescriptionNotes && consultation.prescriptionNotes.trim().length > 0) {
+            const splitNotes = doc.splitTextToSize(consultation.prescriptionNotes, 168);
+            const boxPadding = 6;
+            const titleHeight = 8;
+            const textHeight = splitNotes.length * 5;
+            const boxHeight = titleHeight + textHeight + boxPadding * 2 + 4;
+            const boxX = 14;
+            const boxW = 182;
+            doc.setDrawColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
+            doc.setLineWidth(0.6);
+            doc.rect(boxX, currentY, boxW, boxHeight);
+            doc.setFontSize(9);
+            doc.setFont("helvetica", "bold");
+            doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
+            doc.text("OBSERVACIONES", boxX + boxPadding, currentY + boxPadding + 4);
+            doc.setLineWidth(0.3);
+            doc.line(boxX + boxPadding, currentY + boxPadding + titleHeight, boxX + boxW - boxPadding, currentY + boxPadding + titleHeight);
+            doc.setFontSize(10);
+            doc.setFont("helvetica", "normal");
+            doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
+            doc.text(splitNotes, boxX + boxPadding, currentY + boxPadding + titleHeight + 6);
+            currentY += boxHeight + 10;
+        }
+        await drawSignature(doc, currentY, doctor, consultation);
     }
-
-    if (consultation.prescriptionNotes && consultation.prescriptionNotes.trim().length > 0) {
-        // Caja de Observaciones con recuadro completo
-        const splitNotes = doc.splitTextToSize(consultation.prescriptionNotes, 168);
-        const boxPadding = 6;
-        const titleHeight = 8;
-        const textHeight = splitNotes.length * 5;
-        const boxHeight = titleHeight + textHeight + boxPadding * 2 + 4;
-        const boxX = 14;
-        const boxW = 182;
-
-        // Recuadro completo
-        doc.setDrawColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
-        doc.setLineWidth(0.6);
-        doc.rect(boxX, currentY, boxW, boxHeight);
-
-        // Título OBSERVACIONES dentro del recuadro
-        doc.setFontSize(9); 
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]); 
-        doc.text("OBSERVACIONES", boxX + boxPadding, currentY + boxPadding + 4);
-
-        // Línea separadora debajo del título
-        doc.setLineWidth(0.3);
-        doc.line(boxX + boxPadding, currentY + boxPadding + titleHeight, boxX + boxW - boxPadding, currentY + boxPadding + titleHeight);
-
-        // Texto de las observaciones
-        doc.setFontSize(10); 
-        doc.setFont("helvetica", "normal");
-        doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
-        doc.text(splitNotes, boxX + boxPadding, currentY + boxPadding + titleHeight + 6);
-
-        currentY += boxHeight + 10;
-    }
-    
-    await drawSignature(doc, currentY, doctor, consultation);
 
     return handlePdfOutput(doc, `Receta_${patient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`, action);
 
   } catch (error) {
     console.error("PDF Generation Error", error);
     alert("Error generando receta médica.");
+  }
+};
+
+// ==========================================
+// NOTA MÉDICA (HOJA CARTA)
+// ==========================================
+export const generateMedicalNotePDF = async (
+    consultation: Consultation,
+    patient: Patient,
+    doctor: UserProfile,
+    action: PdfOutputAction = 'download'
+) => {
+  try {
+    const { jsPDF } = await loadPdfLibs();
+    const doc = new jsPDF();
+
+    drawWatermark(doc);
+    drawHeader(doc, doctor, consultation);
+    drawPatientInfo(doc, patient, consultation);
+
+    let currentY = 75;
+
+    // Title
+    doc.setFontSize(16);
+    doc.setFont("helvetica", "bold");
+    doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
+    doc.text("NOTA MÉDICA", 105, currentY, { align: 'center' });
+    currentY += 12;
+
+    // Date of the consultation (not print date)
+    doc.setFontSize(10);
+    doc.setFont("helvetica", "normal");
+    doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
+    let consultationDate = new Date();
+    if (consultation.date) {
+      if (typeof consultation.date === 'object' && 'toDate' in (consultation.date as any)) {
+        consultationDate = (consultation.date as any).toDate();
+      } else {
+        consultationDate = new Date(consultation.date);
+      }
+    }
+    const dateStr = consultationDate.toLocaleDateString('es-GT', { timeZone: 'America/Guatemala', year: 'numeric', month: 'long', day: 'numeric' });
+    doc.text(`Fecha de consulta: ${dateStr}`, 14, currentY);
+    currentY += 10;
+
+    // Content area - draw lines for writing if empty, or render text
+    const noteText = consultation.medicalNote || '';
+    const pageHeight = doc.internal.pageSize.height;
+    const contentEndY = pageHeight - 55; // Leave space for signature
+
+    if (noteText.trim()) {
+      // Render the note text
+      doc.setFontSize(11);
+      doc.setFont("helvetica", "normal");
+      doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
+      const splitText = doc.splitTextToSize(noteText, 182);
+      doc.text(splitText, 14, currentY);
+      currentY += splitText.length * 5 + 10;
+    } else {
+      // Draw ruled lines for handwriting
+      doc.setDrawColor(200, 200, 200);
+      doc.setLineWidth(0.2);
+      const lineSpacing = 8;
+      for (let y = currentY; y < contentEndY; y += lineSpacing) {
+        doc.line(14, y, 196, y);
+      }
+      currentY = contentEndY + 5;
+    }
+
+    await drawSignature(doc, currentY, doctor, consultation);
+
+    return handlePdfOutput(doc, `NotaMedica_${patient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`, action);
+  } catch (error) {
+    console.error("PDF Generation Error (Nota Médica)", error);
+    alert("Error generando nota médica.");
   }
 };
 

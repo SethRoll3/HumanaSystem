@@ -41,6 +41,7 @@ export const EditConsultationModal: React.FC<EditConsultationModalProps> = ({
             exams: [],
             prescription: [],
             prescriptionNotes: '',
+            medicalNote: '',
             omittedFields: {},
             specialtyReferrals: [],
             referralNote: '',

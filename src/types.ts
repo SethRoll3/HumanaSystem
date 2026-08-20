@@ -232,6 +232,7 @@ export interface Consultation {
 
   mentalHealthObservation?: string;
 
+  medicalNote?: string; // Nota Médica libre del doctor
   prescription?: PrescriptionItem[];
   prescriptionGroups?: PrescriptionGroup[];
   prescriptionNotes?: string; // New field for general prescription observations
@@ -274,6 +275,7 @@ export interface Consultation {
     fullFicha?: boolean;
     resonanceOrders?: boolean;
     eegOrders?: boolean;
+    medicalNote?: boolean;
   };
 
   deliveredAt?: number;

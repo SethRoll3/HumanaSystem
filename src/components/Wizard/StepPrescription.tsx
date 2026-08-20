@@ -566,6 +566,24 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
                     {followUpEstimatedDate && <p className="text-[10px] text-slate-400 mt-2 ml-1">Fecha estimada: {new Date(followUpEstimatedDate).toLocaleDateString('es-GT')} {followUpDays ? `(aprox. ${followUpDays} días)` : ''}</p>}
                 </div>
             </div>
+
+            {/* 4. NOTA MÉDICA (Opcional) */}
+            <div className="border-t pt-6">
+                <h4 className="text-lg font-bold text-slate-800 flex items-center gap-2 mb-4">
+                    <div className="bg-blue-500 text-white p-1.5 rounded-lg"><FileText className="w-4 h-4" /></div>
+                    4. Nota Médica
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-700 border border-blue-200 uppercase tracking-wider ml-auto">Opcional — Puede dejarse en blanco</span>
+                </h4>
+                <div>
+                    <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-2 block">
+                        Nota libre para el doctor (se imprime en hoja carta aparte con firma)
+                    </label>
+                    <textarea rows={6} {...register('medicalNote')}
+                        placeholder="Escriba aquí cualquier nota médica adicional... o deje en blanco para escribir a mano al imprimir."
+                        className="w-full text-sm bg-white border border-blue-200 rounded-xl p-4 focus:ring-2 focus:ring-blue-400 focus:border-transparent placeholder:text-slate-400 text-slate-800 shadow-sm resize-none" />
+                    <p className="text-[10px] text-slate-400 mt-2 ml-1">Esta nota se imprime como documento separado en hoja carta. Si se deja en blanco, el PDF sale con espacio para escribir a mano.</p>
+                </div>
+            </div>
         </motion.div>
     );
 };

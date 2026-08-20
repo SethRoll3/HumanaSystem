@@ -43,7 +43,7 @@ import { getPatientByDPI, patientService } from '../services/patientService';
 import { appointmentService } from '../services/appointmentService';
 import { userService } from '../services/userService';
 import { notifyConsultationFinished, notifyReceptionFollowUp } from '../services/notificationService';
-import { generatePrescriptionPDF, generateExamsPDF, generateNursingPDF, generateFullFichaPDF, generateResonanceOrdersPDF, generateEegOrdersPDF } from '../services/pdfService';
+import { generatePrescriptionPDF, generateExamsPDF, generateNursingPDF, generateFullFichaPDF, generateResonanceOrdersPDF, generateEegOrdersPDF, generateMedicalNotePDF } from '../services/pdfService';
 import { PdfViewerModal } from '../components/ui/PdfViewerModal';
 import { specialtyFormsService } from '../services/specialtyFormsService';
 import { doctorScheduleService } from '../services/doctorScheduleService';
@@ -130,6 +130,7 @@ interface WizardFormValues {
   omittedFields?: { [key: string]: boolean };
   isReadyToFinish: boolean;
   prescriptionNotes: string;
+  medicalNote?: string;
   importantNotices: string;
   emotionalEvaluationSelections?: string[];
   specialtyFormId?: string;
@@ -243,7 +244,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
   };
 
   const methods = useForm<WizardFormValues>({
-    defaultValues: { diagnosis: '', signature: null, prescription: [], prescriptionGroups: [{ id: 'group-1', title: 'Receta', items: [], notes: '' }], exams: [], referralGroups: [], specialtyReferrals: [], isReadyToFinish: false, followUpText: '', followUpRequestText: '', followUpDays: undefined, followUpEstimatedDate: undefined, followUpRequired: false, prescriptionNotes: '', importantNotices: '', emotionalEvaluationSelections: [], specialtyFormId: undefined, specialtyFormName: undefined, specialtyData: {}, resonanceOrders: undefined, eegOrders: undefined, selectedProfileId: undefined, detectedPathology: undefined, autoSuggestedProfile: undefined }
+    defaultValues: { diagnosis: '', signature: null, prescription: [], prescriptionGroups: [{ id: 'group-1', title: 'Receta', items: [], notes: '' }], exams: [], referralGroups: [], specialtyReferrals: [], isReadyToFinish: false, followUpText: '', followUpRequestText: '', followUpDays: undefined, followUpEstimatedDate: undefined, followUpRequired: false, prescriptionNotes: '', medicalNote: '', importantNotices: '', emotionalEvaluationSelections: [], specialtyFormId: undefined, specialtyFormName: undefined, specialtyData: {}, resonanceOrders: undefined, eegOrders: undefined, selectedProfileId: undefined, detectedPathology: undefined, autoSuggestedProfile: undefined }
   });
 
   const formValues = methods.watch();
@@ -666,6 +667,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     followUpEstimatedDate: undefined,
     followUpRequired: false,
     prescriptionNotes: '',
+    medicalNote: '',
     importantNotices: '',
     emotionalEvaluationSelections: [],
     specialtyFormId: undefined,
@@ -720,7 +722,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     }
   };
 
-  const handlePrintDoc = async (type: 'prescription' | 'labs' | 'report' | 'full_ficha' | 'resonance_orders' | 'eeg_orders') => {
+  const handlePrintDoc = async (type: 'prescription' | 'labs' | 'report' | 'full_ficha' | 'resonance_orders' | 'eeg_orders' | 'medical_note') => {
     if (!selectedHistoryConsultation || !historyPatient) return;
     try {
       const action: 'download' | 'print' | 'blob' = (isDoctor && !isNurse && !isAdmin) ? 'blob' : 'print';
@@ -773,6 +775,9 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
       } else if (type === 'eeg_orders') {
         pdfFilename = `Ordenes_EEG_${historyPatient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`;
         blobUrl = await generateEegOrdersPDF(consultationToPrint, historyPatient, doctorProfileForPdf, action) ?? null;
+      } else if (type === 'medical_note') {
+        pdfFilename = `NotaMedica_${historyPatient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`;
+        blobUrl = await generateMedicalNotePDF(consultationToPrint, historyPatient, doctorProfileForPdf, action) ?? null;
       } else {
         pdfFilename = `FichaCompleta_${historyPatient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`;
         blobUrl = await generateFullFichaPDF(consultationToPrint, historyPatient, doctorProfileForPdf, action) ?? null;
@@ -794,7 +799,9 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                   ? 'resonanceOrders'
                   : type === 'eeg_orders'
                     ? 'eegOrders'
-                    : 'fullFicha';
+                    : type === 'medical_note'
+                      ? 'medicalNote'
+                      : 'fullFicha';
         const updatedPrintedDocs = { ...(selectedHistoryConsultation.printedDocs || {}), [printedKey]: true };
 
         if (selectedHistoryConsultation.id) {
@@ -1428,7 +1435,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                           noPrescriptionReasonCategory: finalNoPrescriptionReasonCategory,
                           specialtyFormId: specialtyFormId || null, specialtyFormName: specialtyFormName || null,
                           specialtyData: filteredSpecialtyData || {},
-                          printedDocs: { prescription: false, labs: false, report: false, resonanceOrders: false, eegOrders: false }
+                          printedDocs: { prescription: false, labs: false, report: false, resonanceOrders: false, eegOrders: false, medicalNote: false }
                         };
                         if (Array.isArray(finishedData.prescription) && finishedData.prescription.length > 0) {
                           finishedData.prescriptionNumber = await generateUniquePrescriptionNumber();
@@ -1520,7 +1527,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                             specialtyFormId: rest.specialtyFormId || null,
                             specialtyFormName: rest.specialtyFormName || null,
                             specialtyData: rest.specialtyData || {},
-                            printedDocs: { prescription: false, labs: false, report: false, resonanceOrders: false, eegOrders: false }
+                          printedDocs: { prescription: false, labs: false, report: false, resonanceOrders: false, eegOrders: false, medicalNote: false }
                           };
                           if (Array.isArray(finishedData.prescription) && finishedData.prescription.length > 0) {
                             finishedData.prescriptionNumber = await generateUniquePrescriptionNumber();
