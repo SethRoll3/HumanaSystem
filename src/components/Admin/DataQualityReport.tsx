@@ -6,6 +6,7 @@ import { UserProfile, Patient } from '../../types';
 import { ShieldCheck, AlertTriangle, CheckCircle2, Loader2, Eye, Users as UsersIcon, XCircle, UserX } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { toast } from 'sonner';
+import { PatientEditModal } from '../Patients/PatientEditModal';
 
 interface DataQualityReportProps {
     isOpen: boolean;
@@ -39,6 +40,7 @@ export const DataQualityReport: React.FC<DataQualityReportProps> = ({ isOpen, on
     const [qualityAlerts, setQualityAlerts] = useState<QualityAlert[]>([]);
     const [bitacora, setBitacora] = useState('');
     const [reviewedCaseIds, setReviewedCaseIds] = useState<string[]>([]);
+    const [selectedPatientForEdit, setSelectedPatientForEdit] = useState<Patient | null>(null);
     const [summary, setSummary] = useState<DailySummary>({
         totalAppointments: 0,
         arrivedToday: 0,
@@ -96,7 +98,7 @@ export const DataQualityReport: React.FC<DataQualityReportProps> = ({ isOpen, on
                 const missing: string[] = [];
                 const missingResp: string[] = [];
 
-                if (!p.dpi && !p.isMinor) missing.push('DPI');
+                if (!p.dpi && !p.isMinor && !(p.birthDate && (new Date().getFullYear() - new Date(p.birthDate).getFullYear()) < 18)) missing.push('DPI');
                 if (!p.billingCode) missing.push('Código Facturación');
                 if (!p.phone) missing.push('Teléfono');
                 if (!p.gender) missing.push('Género');
@@ -144,6 +146,7 @@ export const DataQualityReport: React.FC<DataQualityReportProps> = ({ isOpen, on
     const canConfirm = bitacora.trim().length > 0;
 
     const openCase = (alert: QualityAlert) => {
+        setSelectedPatientForEdit(alert.patient);
         setReviewedCaseIds(prev => {
             const id = alert.patient.id;
             if (!id || prev.includes(id)) return prev;
@@ -449,6 +452,20 @@ export const DataQualityReport: React.FC<DataQualityReportProps> = ({ isOpen, on
                     </div>
                 </div>
             </motion.div>
+
+        {selectedPatientForEdit && (
+            <PatientEditModal
+                isOpen={true}
+                onClose={() => setSelectedPatientForEdit(null)}
+                patient={selectedPatientForEdit}
+                currentUser={currentUser}
+                qualityAlertMissingFields={qualityAlerts.find(a => a.patient.id === selectedPatientForEdit.id)?.missingFields}
+                onSaved={() => {
+                    setSelectedPatientForEdit(null);
+                    toast.success("Paciente actualizado correctamente");
+                }}
+            />
+        )}
         </div>
     );
 }

@@ -166,11 +166,15 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
   const [currentPatient, setCurrentPatient] = useState<Patient | null>(null);
   const [currentConsultationId, setCurrentConsultationId] = useState<string | null>(null);
   const [currentAppointmentId, setCurrentAppointmentId] = useState<string | null>(null);
+  const [currentAppointmentDate, setCurrentAppointmentDate] = useState<Date | null>(null);
   const [step, setStep] = useState(0);
   const [isCuadernoExpanded, setIsCuadernoExpanded] = useState(true);
 
   const [todaysAppointments, setTodaysAppointments] = useState<Appointment[]>([]);
   const [residentAppointments, setResidentAppointments] = useState<Appointment[]>([]);
+  const [searchAppointments, setSearchAppointments] = useState<Appointment[] | null>(null);
+  const [isLoadingSearch, setIsLoadingSearch] = useState(false);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [agendaPage, setAgendaPage] = useState(1);
   const [agendaDateFilter, setAgendaDateFilter] = useState('');
   const [isSaving, setIsSaving] = useState(false);
@@ -460,6 +464,47 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     }
   }, [user.uid, isDoctor, isAdmin, isResident, agendaViewMode, agendaDateFilter]);
 
+  // SEARCH EN FIRESTORE (sin filtro de fecha)
+  useEffect(() => {
+    if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+
+    if (!agendaSearchTerm.trim()) {
+      setSearchAppointments(null);
+      setIsLoadingSearch(false);
+      return;
+    }
+
+    setIsLoadingSearch(true);
+    searchDebounceRef.current = setTimeout(async () => {
+      try {
+        const filterId = isDoctor ? user.uid : undefined;
+        let constraints: any[] = [orderBy('date', 'asc')];
+        if (filterId) constraints.push(where('doctorId', '==', filterId));
+
+        const q = query(collection(db, 'appointments'), ...constraints);
+        const snap = await getDocs(q);
+        const results: Appointment[] = [];
+        snap.forEach(docSnap => {
+          const raw = docSnap.data() as any;
+          results.push({
+            id: docSnap.id,
+            ...raw,
+            date: raw.date instanceof Timestamp ? raw.date.toDate() : new Date(raw.date),
+            endDate: raw.endDate instanceof Timestamp ? raw.endDate.toDate() : new Date(raw.endDate),
+          });
+        });
+        setSearchAppointments(results);
+      } catch (e) {
+        console.error("Error en search de agenda:", e);
+        setSearchAppointments(null);
+      } finally {
+        setIsLoadingSearch(false);
+      }
+    }, 400);
+
+    return () => { if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current); };
+  }, [agendaSearchTerm, isDoctor, user.uid]);
+
   // CARGAR DATOS PARA MODAL DE CITA
   const loadModalData = async () => {
     const [pats, docs] = await Promise.all([
@@ -505,6 +550,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
 
     try {
       setCurrentAppointmentId(appt.id ?? null);
+      setCurrentAppointmentDate(appt.date instanceof Date ? appt.date : new Date(appt.date));
       setCurrentConsultationType(appt.consultationType || 'Nueva');
       setCurrentModality(appt.modality || 'Presencial');
       const durationSeconds = calculateAppointmentDurationSeconds(appt);
@@ -912,16 +958,33 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
   const normalizeSearch = (value: string) =>
     value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
 
-  const baseAppointments = (ENABLE_NURSE_RESIDENT_FLOW && isResident) ? residentAppointments : filteredAppointments;
+  const baseAppointments = searchAppointments
+    ?? ((ENABLE_NURSE_RESIDENT_FLOW && isResident) ? residentAppointments : filteredAppointments);
   const normalizedAgendaSearch = normalizeSearch(agendaSearchTerm);
-  const searchedAppointments = baseAppointments.filter(appt => {
-    if (!normalizedAgendaSearch) return true;
-    const haystack = normalizeSearch(`${appt.patientName || ''} ${appt.doctorName || ''}`);
-    return haystack.includes(normalizedAgendaSearch);
-  });
+  const searchedAppointments = searchAppointments
+    ? baseAppointments.filter(appt => {
+        if (!normalizedAgendaSearch) return true;
+        const haystack = normalizeSearch(`${appt.patientName || ''} ${appt.doctorName || ''}`);
+        return haystack.includes(normalizedAgendaSearch);
+      })
+    : baseAppointments;
 
-  const totalPages = Math.ceil(searchedAppointments.length / AGENDA_PAGE_SIZE) || 1;
-  const listAppointments = searchedAppointments.slice((agendaPage - 1) * AGENDA_PAGE_SIZE, agendaPage * AGENDA_PAGE_SIZE);
+  // Orden inteligente para search: futuras cercanas primero, luego pasadas recientes
+  const sortedAppointments = searchAppointments
+    ? [...searchedAppointments].sort((a, b) => {
+        const now = new Date();
+        const dateA = a.date instanceof Date ? a.date : new Date(a.date);
+        const dateB = b.date instanceof Date ? b.date : new Date(b.date);
+        const aIsPast = dateA < now;
+        const bIsPast = dateB < now;
+        if (aIsPast && bIsPast) return dateB.getTime() - dateA.getTime();
+        if (!aIsPast && !bIsPast) return dateA.getTime() - dateB.getTime();
+        return aIsPast ? 1 : -1;
+      })
+    : searchedAppointments;
+
+  const totalPages = Math.ceil(sortedAppointments.length / AGENDA_PAGE_SIZE) || 1;
+  const listAppointments = sortedAppointments.slice((agendaPage - 1) * AGENDA_PAGE_SIZE, agendaPage * AGENDA_PAGE_SIZE);
 
   const handleToggleNurseFlow = async (appt: Appointment) => {
     if (!ENABLE_NURSE_RESIDENT_FLOW) {
@@ -1476,7 +1539,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                         setLastFinishedConsultation({ ...finishedData, patientName: currentPatient!.fullName } as Consultation);
                         setLastFinishedPatient(currentPatient);
                         setCurrentPatient(null); setCurrentConsultationType(undefined); setCurrentModality(undefined);
-                        setCurrentAppointmentId(null); setStep(0); methods.reset(); setShowSuccessModal(true);
+                        setCurrentAppointmentId(null); setCurrentAppointmentDate(null); setStep(0); methods.reset(); setShowSuccessModal(true);
                         fetchAgendaPage(isResident);
                       } catch (e) {
                         console.error("Error CRÍTICO al guardar consulta:", e);
@@ -1505,6 +1568,17 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                   {step === 2 && (
                     <button
                       onClick={methods.handleSubmit(async (d) => {
+                        if (currentAppointmentDate) {
+                          const today = new Date();
+                          today.setHours(0, 0, 0, 0);
+                          const apptDay = new Date(currentAppointmentDate);
+                          apptDay.setHours(0, 0, 0, 0);
+                          if (apptDay > today) {
+                            const fechaStr = apptDay.toLocaleDateString('es-GT', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+                            toast.error(`No se puede finalizar: la cita es para el ${fechaStr}. Solo puede finalizar el día de la cita o después.`);
+                            return;
+                          }
+                        }
                         setIsSaving(true);
                         try {
                           const consultationRef = doc(db, 'consultations', currentConsultationId!);
@@ -1568,7 +1642,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                           setLastFinishedConsultation({ ...finishedData, patientName: currentPatient!.fullName } as Consultation);
                           setLastFinishedPatient(currentPatient);
                           setCurrentPatient(null); setCurrentConsultationType(undefined); setCurrentModality(undefined);
-                          setCurrentAppointmentId(null); setStep(0); methods.reset(); setShowSuccessModal(true);
+                          setCurrentAppointmentId(null); setCurrentAppointmentDate(null); setStep(0); methods.reset(); setShowSuccessModal(true);
                           fetchAgendaPage(isResident);
                         } catch (e) {
                           console.error("Error CRÍTICO al guardar consulta:", e);
@@ -1646,6 +1720,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                 {agendaViewMode === 'list' ? (
                   <AgendaListView
                     appointments={listAppointments}
+                    isLoadingSearch={isLoadingSearch}
                     isDoctor={isDoctor}
                     isResident={isResident}
                     isNurse={isNurse}

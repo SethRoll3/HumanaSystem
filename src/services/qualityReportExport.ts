@@ -80,7 +80,7 @@ export const generateQualityReportExcel = async (startDate: Date, endDate: Date)
         if (!p) return;
 
         const missing: string[] = [];
-        if (!p.dpi && !p.isMinor) missing.push('DPI');
+        if (!p.dpi && !p.isMinor && !(p.birthDate && (new Date().getFullYear() - new Date(p.birthDate).getFullYear()) < 18)) missing.push('DPI');
         if (!p.billingCode) missing.push('Código Facturación');
         if (!p.phone) missing.push('Teléfono');
         if (!p.gender) missing.push('Género');

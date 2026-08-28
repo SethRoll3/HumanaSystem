@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useEffect, useRef, useState } from 'react';
-import { X, Save, Loader2, UploadCloud, Camera, RefreshCw, Trash2 } from 'lucide-react';
+import { X, Save, Loader2, UploadCloud, Camera, RefreshCw, Trash2, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import { Patient, PatientFile, UserProfile } from '../../types';
 import { COUNTRIES, GT_DEPARTMENTS, GT_ZONES, MUNICIPALITIES_WITH_ZONES, getMunicipalitiesForDepartment } from '../../data/geography.ts';
@@ -17,6 +17,7 @@ interface PatientEditModalProps {
   currentUser: UserProfile;
   appointmentId?: string;
   onSaved?: (updated: Patient) => void;
+  qualityAlertMissingFields?: string[];
 }
 
 export const PatientEditModal: React.FC<PatientEditModalProps> = ({
@@ -25,7 +26,8 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
   patient,
   currentUser,
   appointmentId,
-  onSaved
+  onSaved,
+  qualityAlertMissingFields
 }) => {
   const [formValues, setFormValues] = useState<Patient>(patient);
   const [isSaving, setIsSaving] = useState(false);
@@ -265,6 +267,24 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
             <X className="w-6 h-6 md:w-7 md:h-7" />
           </button>
         </div>
+
+        {qualityAlertMissingFields && qualityAlertMissingFields.length > 0 && (
+          <div className="mx-6 md:mx-8 mt-4 p-4 bg-red-50 border border-red-200 rounded-2xl shrink-0">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-red-500 mt-0.5 shrink-0" />
+              <div>
+                <p className="text-sm font-bold text-red-700 mb-2">Campos faltantes que aparecen en el reporte de calidad:</p>
+                <div className="flex flex-wrap gap-2">
+                  {qualityAlertMissingFields.map(field => (
+                    <span key={field} className="px-3 py-1 bg-red-100 text-red-700 rounded-lg text-xs font-bold border border-red-200">
+                      {field}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         <form onSubmit={handleSave} className="flex-1 flex flex-col overflow-hidden">
           <div className="p-6 md:p-8 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-6 overflow-y-auto custom-scrollbar flex-1 bg-white">

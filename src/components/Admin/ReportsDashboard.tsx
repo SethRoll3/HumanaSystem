@@ -45,7 +45,7 @@ const normalizeText = (value: string) =>
 
 const getMissingFields = (patient: Patient) => {
   const missing: string[] = [];
-  if (!patient.dpi && !patient.isMinor) missing.push('DPI');
+  if (!patient.dpi && !patient.isMinor && !(patient.birthDate && (new Date().getFullYear() - new Date(patient.birthDate).getFullYear()) < 18)) missing.push('DPI');
   if (!patient.billingCode) missing.push('Código Facturación');
   if (!patient.phone) missing.push('Teléfono');
   if (!patient.gender) missing.push('Género');

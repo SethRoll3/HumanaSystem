@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle, FileText, List, Lock, Zap, Search } from 'lucide-react';
+import { CheckCircle, FileText, List, Lock, Zap, Search, Loader2 } from 'lucide-react';
 import { Appointment } from '../../types';
 
 interface AgendaListViewPagination {
@@ -31,6 +31,7 @@ interface AgendaListViewProps {
   onDateFilterChange?: (value: string) => void;
   onClearDateFilter?: () => void;
   enableNurseResidentFlow?: boolean;
+  isLoadingSearch?: boolean;
 }
 
 export const AgendaListView: React.FC<AgendaListViewProps> = ({
@@ -53,7 +54,8 @@ export const AgendaListView: React.FC<AgendaListViewProps> = ({
   dateFilter,
   onDateFilterChange,
   onClearDateFilter,
-  enableNurseResidentFlow = true
+  enableNurseResidentFlow = true,
+  isLoadingSearch = false
 }) => {
   const showPagination = !!pagination;
   const showSearch = typeof searchTerm === 'string' && !!onSearchTermChange;
@@ -242,7 +244,12 @@ export const AgendaListView: React.FC<AgendaListViewProps> = ({
           {appointments.length === 0 && (
             <tr>
               <td colSpan={6} className="p-12 text-center text-slate-400 italic font-medium">
-                {isResident ? 'No hay citas asignadas por ahora' :
+                {isLoadingSearch ? (
+                  <div className="flex items-center justify-center gap-2">
+                    <Loader2 className="w-5 h-5 animate-spin text-brand-500" />
+                    Buscando citas...
+                  </div>
+                ) : isResident ? 'No hay citas asignadas por ahora' :
                   isNurse ? 'No hay consultas activas o finalizadas por revisar' :
                   'No hay citas para mostrar'}
               </td>
