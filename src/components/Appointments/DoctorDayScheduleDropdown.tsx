@@ -71,8 +71,10 @@ export const DoctorDayScheduleDropdown: React.FC<DoctorDayScheduleDropdownProps>
   };
 
   useEffect(() => {
-    loadDoctorSchedules();
-  }, [disabled]);
+    if (isOpen && !loading && doctorSchedules.length === 0) {
+      loadDoctorSchedules();
+    }
+  }, [isOpen]);
 
   const attending = doctorSchedules.filter(d => d.scheduleMode === 'available' || d.scheduleMode === 'no_rules');
   const notAttending = doctorSchedules.filter(d => d.scheduleMode === 'unavailable');

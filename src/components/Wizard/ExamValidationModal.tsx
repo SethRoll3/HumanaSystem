@@ -15,7 +15,7 @@ interface ExamValidationModalProps {
     pathologyNames?: { name: string; normalizedKey: string }[];
 }
 
-const EG_DURATIONS = ['1/2 hora', '1 hora', '3 horas', '5 horas', '8 horas'];
+import { EG_DURATIONS } from '../../constants';
 const EMOTIONAL_SPECIALTIES = ['Psiquiatria', 'Psicologia', 'Neuropsicologia'];
 const normalizeText = (t: string) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 const isFilled = (v: any) => typeof v === 'string' && v.trim().length > 0;

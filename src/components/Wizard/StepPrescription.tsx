@@ -7,7 +7,7 @@ import { parsePrescriptionWithAI, analyzeExternalMedicine, analyzeFollowUpIntent
 import { normalizeText } from '../../services/pharmacySalesService.ts';
 import { suggestPathology } from '../../services/pathologySuggestion.ts';
 import { suggestProfileForPathology } from '../../data/diagnosticProfiles.ts';
-import { Medicine, UserProfile, Pathology, PrescriptionGroup } from '../../../types.ts';
+import { Medicine, UserProfile, Pathology, PrescriptionGroup } from '../../types.ts';
 import { logAuditAction } from '../../services/auditService.ts';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'framer-motion';

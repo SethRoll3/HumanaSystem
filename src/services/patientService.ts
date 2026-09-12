@@ -262,13 +262,13 @@ export const getPatientConsultations = async (patientId: string, patientName?: s
         const appointmentMap = new Map<string, Appointment>();
 
         // Strategy 1: Query by patientId
-        const q1 = query(collection(db, 'consultations'), where('patientId', '==', patientId));
+        const q1 = query(collection(db, 'consultations'), where('patientId', '==', patientId), limit(100));
         const snap1 = await getDocs(q1);
         snap1.docs.forEach(d => consultationMap.set(d.id, { ...(d.data() as any), id: d.id } as Consultation));
 
         // Strategy 2: Query by patientName
         if (patientName) {
-            const q2 = query(collection(db, 'consultations'), where('patientName', '==', patientName));
+            const q2 = query(collection(db, 'consultations'), where('patientName', '==', patientName), limit(100));
             const snap2 = await getDocs(q2);
             snap2.docs.forEach(d => {
                 if (!consultationMap.has(d.id)) consultationMap.set(d.id, { ...(d.data() as any), id: d.id } as Consultation);
@@ -277,7 +277,7 @@ export const getPatientConsultations = async (patientId: string, patientName?: s
 
         // Strategy 3: Query by billingCode
         if (patientBillingCode) {
-            const q3 = query(collection(db, 'consultations'), where('patientId', '==', patientBillingCode));
+            const q3 = query(collection(db, 'consultations'), where('patientId', '==', patientBillingCode), limit(100));
             const snap3 = await getDocs(q3);
             snap3.docs.forEach(d => {
                 if (!consultationMap.has(d.id)) consultationMap.set(d.id, { ...(d.data() as any), id: d.id } as Consultation);
@@ -286,7 +286,7 @@ export const getPatientConsultations = async (patientId: string, patientName?: s
 
         // Strategy 4: Query by DPI
         if (patientDpi && patientDpi !== '000') {
-            const q4 = query(collection(db, 'consultations'), where('patientId', '==', patientDpi));
+            const q4 = query(collection(db, 'consultations'), where('patientId', '==', patientDpi), limit(100));
             const snap4 = await getDocs(q4);
             snap4.docs.forEach(d => {
                 if (!consultationMap.has(d.id)) consultationMap.set(d.id, { ...(d.data() as any), id: d.id } as Consultation);
@@ -302,12 +302,12 @@ export const getPatientConsultations = async (patientId: string, patientName?: s
         );
 
         // Same multi-strategy approach for appointments
-        const aq1 = query(collection(db, 'appointments'), where('patientId', '==', patientId));
+        const aq1 = query(collection(db, 'appointments'), where('patientId', '==', patientId), limit(100));
         const asnap1 = await getDocs(aq1);
         asnap1.docs.forEach(d => appointmentMap.set(d.id, { ...(d.data() as any), id: d.id } as Appointment));
 
         if (patientName) {
-            const aq2 = query(collection(db, 'appointments'), where('patientName', '==', patientName));
+            const aq2 = query(collection(db, 'appointments'), where('patientName', '==', patientName), limit(100));
             const asnap2 = await getDocs(aq2);
             asnap2.docs.forEach(d => {
                 if (!appointmentMap.has(d.id)) appointmentMap.set(d.id, { ...(d.data() as any), id: d.id } as Appointment);
@@ -315,7 +315,7 @@ export const getPatientConsultations = async (patientId: string, patientName?: s
         }
 
         if (patientBillingCode) {
-            const aq3 = query(collection(db, 'appointments'), where('patientId', '==', patientBillingCode));
+            const aq3 = query(collection(db, 'appointments'), where('patientId', '==', patientBillingCode), limit(100));
             const asnap3 = await getDocs(aq3);
             asnap3.docs.forEach(d => {
                 if (!appointmentMap.has(d.id)) appointmentMap.set(d.id, { ...(d.data() as any), id: d.id } as Appointment);
@@ -323,7 +323,7 @@ export const getPatientConsultations = async (patientId: string, patientName?: s
         }
 
         if (patientDpi && patientDpi !== '000') {
-            const aq4 = query(collection(db, 'appointments'), where('patientId', '==', patientDpi));
+            const aq4 = query(collection(db, 'appointments'), where('patientId', '==', patientDpi), limit(100));
             const asnap4 = await getDocs(aq4);
             asnap4.docs.forEach(d => {
                 if (!appointmentMap.has(d.id)) appointmentMap.set(d.id, { ...(d.data() as any), id: d.id } as Appointment);
@@ -435,10 +435,10 @@ export const patientService = {
     },
 
     async getAll() {
-        // Traer TODOS los pacientes sin límite artificial
         const q = query(
             collection(db, COLLECTION_NAME),
-            orderBy('fullName', 'asc')
+            orderBy('fullName', 'asc'),
+            limit(500)
         );
         const snapshot = await getDocs(q);
         return snapshot.docs.map(doc => ({

@@ -200,7 +200,7 @@ export interface EegOrder {
 
 export interface Consultation {
   id?: string;
-  status: 'waiting' | 'in_progress' | 'finished' | 'delivered'; // Workflow Status Updated
+  status: 'waiting' | 'in_progress' | 'finished' | 'delivered' | 'abandoned'; // Workflow Status Updated
   paymentReceipt?: string; // Boleta de Pago
   paymentAmount?: number; // NUEVO: Valor de la boleta para contabilidad
   consultationType?: 'Nueva' | 'Reconsulta';
@@ -213,6 +213,7 @@ export interface Consultation {
   doctorName?: string;
   doctorSpecialty?: string;
   date: number;
+  finishedAt?: number; // Date.now() cuando doctor finaliza la consulta
   appointmentId?: string;
 
   // Clinical Data (Can be null initially)

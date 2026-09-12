@@ -11,7 +11,7 @@ import {
     getPrescriptionReviews, updateReviewStatus, getReviewStats,
     COMMON_FLAGS
 } from '../../services/prescriptionReviewService';
-import { UserProfile } from '../../../types';
+import { UserProfile } from '../../types';
 
 interface MedicineReviewPageProps {
     currentUser: UserProfile;

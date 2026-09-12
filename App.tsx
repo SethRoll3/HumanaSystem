@@ -7,7 +7,7 @@ import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from './src/firebase/config.ts';
 import { DoctorStation } from './src/pages/DoctorStation.tsx';
 import { specialtyFormsService } from './src/services/specialtyFormsService.ts';
-import { UserProfile } from './types.ts';
+import { UserProfile } from './src/types.ts';
 import { Lock, Mail, Eye, EyeOff, Activity, ChevronRight, Loader2, ShieldAlert } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { LOGO_BASE64 } from './src/data/assets.ts';

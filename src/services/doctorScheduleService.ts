@@ -1,4 +1,4 @@
-import { collection, addDoc, updateDoc, deleteDoc, doc, getDoc, getDocs, query, where, Timestamp, setDoc } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, deleteDoc, doc, getDoc, getDocs, query, where, Timestamp, setDoc, limit } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { Appointment, DoctorDaySchedule, DoctorScheduleSettings } from '../types';
 
@@ -54,7 +54,7 @@ export const doctorScheduleService = {
   },
 
   async getSchedulesByDoctor(doctorId: string): Promise<DoctorDaySchedule[]> {
-    const q = query(collection(db, SCHEDULE_COLLECTION), where('doctorId', '==', doctorId));
+    const q = query(collection(db, SCHEDULE_COLLECTION), where('doctorId', '==', doctorId), limit(31));
     const snap = await getDocs(q);
     return snap.docs
       .map(d => ({ id: d.id, ...(d.data() as any) } as DoctorDaySchedule))
@@ -66,7 +66,8 @@ export const doctorScheduleService = {
     const q = query(
       collection(db, SCHEDULE_COLLECTION),
       where('doctorId', '==', doctorId),
-      where('date', '==', dateKey)
+      where('date', '==', dateKey),
+      limit(1)
     );
 
     let exceptions: DoctorDaySchedule[] = [];

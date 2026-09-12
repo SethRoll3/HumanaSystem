@@ -14,8 +14,9 @@ interface StepExamsProps {
     appointmentType?: 'Nueva' | 'Reconsulta';
 }
 
+import { EG_DURATIONS } from '../../constants';
+
 const OPTIONAL_EXAMS_TYPES = ['Otros'];
-const EG_DURATIONS = ['1/2 hora', '1 hora', '3 horas', '5 horas', '8 horas'];
 
 const normalizeText = (text: string) => {
   return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();

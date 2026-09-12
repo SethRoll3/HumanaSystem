@@ -3,7 +3,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { collection, query, getDocs, where, addDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../../firebase/config';
 import { logAuditAction } from '../../services/auditService';
-import { UserProfile, Consultation } from '../../../types';
+import { UserProfile, Consultation } from '../../types';
 import { Wand2, Link2, Unlink, Check, X, Loader2, RefreshCw, FlaskConical, AlertTriangle, FileText, Calendar, Filter, ChevronDown, ChevronUp } from 'lucide-react';
 import { toast } from 'sonner';
 import { medicineNormalizationService, MedNormalizationRule, DuplicateCluster, detectDuplicateClusters } from '../../services/medicineNormalizationService';

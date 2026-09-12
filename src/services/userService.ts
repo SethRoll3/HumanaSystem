@@ -1,7 +1,7 @@
 
 import { initializeApp, getApp, getApps, deleteApp } from 'firebase/app';
 import { getAuth, createUserWithEmailAndPassword, signOut, updateEmail, updatePassword } from 'firebase/auth';
-import { collection, doc, getDocs, setDoc, updateDoc, query, where, orderBy, Timestamp } from 'firebase/firestore';
+import { collection, doc, getDocs, setDoc, updateDoc, query, where, orderBy, Timestamp, limit } from 'firebase/firestore';
 import { db, firebaseConfig, functions } from '../firebase/config';
 import { UserProfile } from '../types';
 import { logAuditAction } from './auditService';
@@ -14,25 +14,25 @@ const normalizeDoctorName = (value: string) => {
 export const userService = {
     getDoctors: async (): Promise<UserProfile[]> => {
         const usersRef = collection(db, 'users');
-        const snapshot = await getDocs(query(usersRef, where('role', 'in', ['doctor', 'licenciado'])));
+        const snapshot = await getDocs(query(usersRef, where('role', 'in', ['doctor', 'licenciado']), limit(100)));
         return snapshot.docs.map(doc => ({ uid: doc.id, ...(doc.data() as any) } as UserProfile)).filter(d => d.isActive !== false);
     },
     getAllUsers: async (): Promise<UserProfile[]> => {
         const usersRef = collection(db, 'users');
-        const snapshot = await getDocs(query(usersRef, orderBy('name')));
+        const snapshot = await getDocs(query(usersRef, orderBy('name'), limit(200)));
         return snapshot.docs.map(doc => ({ uid: doc.id, ...(doc.data() as any) } as UserProfile));
     }
 };
 
 export const getAllUsers = async (): Promise<UserProfile[]> => {
     const usersRef = collection(db, 'users');
-    const snapshot = await getDocs(query(usersRef, orderBy('name')));
+    const snapshot = await getDocs(query(usersRef, orderBy('name'), limit(200)));
     return snapshot.docs.map(doc => ({ uid: doc.id, ...(doc.data() as any) } as UserProfile));
 };
 
 export const getActiveDoctors = async (): Promise<UserProfile[]> => {
     const usersRef = collection(db, 'users');
-    const snapshot = await getDocs(query(usersRef, where('role', 'in', ['doctor', 'licenciado'])));
+    const snapshot = await getDocs(query(usersRef, where('role', 'in', ['doctor', 'licenciado']), limit(100)));
     return snapshot.docs.map(doc => ({ uid: doc.id, ...(doc.data() as any) } as UserProfile)).filter(d => d.isActive !== false);
 };
 

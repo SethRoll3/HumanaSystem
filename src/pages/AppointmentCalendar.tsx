@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Calendar, dateFnsLocalizer, Views } from 'react-big-calendar';
 import { format } from 'date-fns/format';
 import { parse } from 'date-fns/parse';
@@ -107,16 +107,16 @@ interface AppointmentCalendarProps {
   user?: UserProfile;
 }
 
-const CustomMonthView = ({
+const CustomMonthView = React.memo(({
   date,
-  appointments,
+  appointmentsByDay,
   onSelectSlot,
   onSelectEvent,
   onShowDayAppointments,
   patientLookup
 }: {
   date: Date,
-  appointments: CalendarAppointment[],
+  appointmentsByDay: Map<string, CalendarAppointment[]>,
   onSelectSlot: (d: Date) => void,
   onSelectEvent: (app: Appointment) => void,
   onShowDayAppointments: (day: Date, apps: CalendarAppointment[]) => void,
@@ -134,12 +134,11 @@ const CustomMonthView = ({
   const getResolvedName = (app: CalendarAppointment) => {
     if (app.patientName && app.patientName !== 'Desconocido') return app.patientName;
     const p = patientLookup.get(app.patientId);
-    if (p?.fullName) {
-      if (app.id) appointmentService.resolveAndFixPatientName(app.id, app.patientId);
-      return p.fullName;
-    }
+    if (p?.fullName) return p.fullName;
     return app.patientName || 'Desconocido';
   };
+
+  const todayKey = format(new Date(), 'yyyy-MM-dd');
 
   return (
     <div className="flex flex-col h-full bg-white overflow-hidden">
@@ -152,22 +151,19 @@ const CustomMonthView = ({
       </div>
 
       <div className="grid grid-cols-7 auto-rows-fr flex-1 overflow-y-auto">
-        {calendarDays.map((day, idx) => {
-          const dayApps = appointments.filter(app => isSameDay(app.date, day));
+        {calendarDays.map((day) => {
+          const dayKey = format(day, 'yyyy-MM-dd');
+          const dayApps = appointmentsByDay.get(dayKey) || [];
           const isCurrentMonth = isSameMonth(day, date);
 
           return (
             <div
-              key={day.toISOString()}
+              key={dayKey}
               onClick={() => onSelectSlot(day)}
-              className={`
-                                min-h-[100px] border-b border-r border-slate-100 p-2 transition-colors cursor-pointer hover:bg-slate-50
-                                ${!isCurrentMonth ? 'bg-slate-50/50 text-slate-400' : 'bg-white'}
-                                ${isSameDay(day, new Date()) ? 'bg-blue-50/30' : ''}
-                            `}
+              className={`min-h-[100px] border-b border-r border-slate-100 p-2 transition-colors cursor-pointer hover:bg-slate-50 ${!isCurrentMonth ? 'bg-slate-50/50 text-slate-400' : 'bg-white'} ${dayKey === todayKey ? 'bg-blue-50/30' : ''}`}
             >
               <div className="flex justify-between items-start mb-1">
-                <span className={`text-sm font-bold ${isSameDay(day, new Date()) ? 'bg-blue-600 text-white w-6 h-6 flex items-center justify-center rounded-full' : ''}`}>
+                <span className={`text-sm font-bold ${dayKey === todayKey ? 'bg-blue-600 text-white w-6 h-6 flex items-center justify-center rounded-full' : ''}`}>
                   {format(day, 'd')}
                 </span>
               </div>
@@ -218,7 +214,7 @@ const CustomMonthView = ({
       </div>
     </div>
   );
-};
+});
 
 export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }) => {
   const isDoctor = user?.role === 'doctor' || user?.role === 'licenciado';
@@ -277,16 +273,24 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
     return map;
   }, [patients]);
 
+  // Pre-compute appointments by day to avoid O(n*m) filtering in CustomMonthView
+  const appointmentsByDay = useMemo(() => {
+    const map = new Map<string, CalendarAppointment[]>();
+    appointments.forEach(app => {
+      const key = format(app.date, 'yyyy-MM-dd');
+      const existing = map.get(key) || [];
+      existing.push(app);
+      map.set(key, existing);
+    });
+    return map;
+  }, [appointments]);
+
   const getPatientName = (appointment: CalendarAppointment) => {
     if (appointment.patientName && appointment.patientName !== 'Desconocido') {
       return appointment.patientName;
     }
     const patient = patientLookup.get(appointment.patientId);
     if (patient?.fullName) {
-      // Intentar arreglar el nombre en la base de datos en segundo plano
-      if (appointment.id) {
-        appointmentService.resolveAndFixPatientName(appointment.id, appointment.patientId);
-      }
       return patient.fullName;
     }
     return appointment.patientName || 'Desconocido';
@@ -438,15 +442,6 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
   const loadData = async () => { ... } 
   */
 
-  // Función auxiliar para recargar SOLO si es necesario (ej. después de crear), 
-  // aunque con onSnapshot ya no es estrictamente necesario llamar a loadData() para ver cambios.
-  // Mantenemos una versión simplificada o vacía para compatibilidad con el código existente que llama a loadData()
-  const loadData = async () => {
-    // No-op: La suscripción se encarga de actualizar.
-    // Opcional: Podríamos refrescar datos estáticos si fuera necesario, pero raramente cambian.
-    console.log("Data refresh handled by realtime subscription");
-  };
-
   const handleNavigate = (action: 'PREV' | 'NEXT' | 'TODAY') => {
     let newDate = new Date(viewDate);
 
@@ -469,7 +464,6 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
     try {
       await appointmentService.createAppointment({ ...data, createdBy: user?.uid || 'system' }, user?.email || 'system@humana.com');
       toast.success("Cita agendada correctamente");
-      loadData();
     } catch (error: any) {
       console.error("Error al guardar la cita:", error);
       const message = typeof error?.message === 'string' && error.message.trim()
@@ -482,34 +476,26 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
   const handleConfirmPhone = async (id: string, method: string) => {
     const loadingToast = toast.loading("Confirmando...");
     try {
-      await Promise.race([
-        appointmentService.confirmByPhone(id, user?.uid || 'unknown', method),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout-Firebase')), 5000))
-      ]);
+      await appointmentService.confirmByPhone(id, user?.uid || 'unknown', method);
       toast.success("Confirmada exitosamente", { id: loadingToast });
+      setSelectedAppointment(prev => prev?.id === id ? { ...prev, status: 'confirmed_phone' as any } : prev);
       setIsDetailsModalOpen(false);
-      loadData();
     } catch (e: any) {
       console.error(e);
-      const errMsg = e?.message || '';
-      toast.error(errMsg.includes('Quota') || errMsg.includes('Timeout') ? "Error: Cuota de Firebase excedida o red lenta." : "Error al confirmar", { id: loadingToast });
+      toast.error("Error al confirmar", { id: loadingToast });
     }
   };
 
   const handleRegisterPayment = async (id: string, receipt: string, amt: number) => {
     const loadingToast = toast.loading("Registrando pago...");
     try {
-      await Promise.race([
-        appointmentService.registerPayment(id, user?.uid || 'unknown', receipt, amt),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout-Firebase')), 5000))
-      ]);
-      toast.success("Pagada", { id: loadingToast });
+      await appointmentService.registerPayment(id, user?.uid || 'unknown', receipt, amt);
+      toast.success("Pago registrado", { id: loadingToast });
+      setSelectedAppointment(prev => prev?.id === id ? { ...prev, status: 'paid_checked_in' as any } : prev);
       setIsDetailsModalOpen(false);
-      loadData();
     } catch (e: any) {
       console.error(e);
-      const errMsg = e?.message || '';
-      toast.error(errMsg.includes('Quota') || errMsg.includes('Timeout') ? "Error: Cuota de Firebase excedida o red lenta." : "Error al registrar pago", { id: loadingToast });
+      toast.error("Error al registrar pago", { id: loadingToast });
     }
   };
 
@@ -553,7 +539,6 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
       }
 
       setIsDetailsModalOpen(false);
-      loadData();
     } catch (e: any) {
       console.error(e);
       const errMsg = e?.message || '';
@@ -582,7 +567,6 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
       });
       toast.success("Cita actualizada");
       setIsDetailsModalOpen(false);
-      loadData();
     } catch (error) {
       console.error("Error al actualizar cita", error);
       toast.error("No se pudieron guardar los cambios de la cita. Verifique permisos.");
@@ -735,7 +719,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
             />
           </div>
 
-          <button onClick={() => loadData()} className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg"><RefreshCw className="w-5 h-5" /></button>
+          <button onClick={() => {}} className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg"><RefreshCw className="w-5 h-5" /></button>
         </div>
       </div>
 
@@ -769,7 +753,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
         {currentView === 'month' ? (
           <CustomMonthView
             date={viewDate}
-            appointments={appointments}
+            appointmentsByDay={appointmentsByDay}
             onSelectSlot={(d) => {
               if (!canCreate) return;
               if (d < new Date() && !isSameDay(d, new Date())) { toast.error("No pasado"); return; }
@@ -872,7 +856,6 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
             setResidentPatient(null);
             setShowResidentIntakeModal(false);
             setIsDetailsModalOpen(false);
-            await loadData();
           }}
         />
       )}

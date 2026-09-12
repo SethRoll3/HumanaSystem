@@ -31,8 +31,8 @@ interface AppointmentDetailsModalProps {
   isOpen: boolean;
   onClose: () => void;
   appointment: Appointment | null;
-  onConfirmPhone: (id: string, method: string) => void;
-  onRegisterPayment: (id: string, receiptNumber: string, amount: number) => void;
+  onConfirmPhone: (id: string, method: string) => Promise<void> | void;
+  onRegisterPayment: (id: string, receiptNumber: string, amount: number) => Promise<void> | void;
   onCancel: (id: string, reason: string) => void;
   onUpdateAppointment?: (id: string, updates: Partial<Appointment>) => Promise<void> | void;
   userRole: string; 
@@ -301,8 +301,8 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
 
   const canMarkNoShow = canMarkNoShowBase;
 
-  const handlePaymentSubmit = (data: any) => {
-    onRegisterPayment(appointment.id!, data.receiptNumber, data.amount);
+  const handlePaymentSubmit = async (data: any) => {
+    await onRegisterPayment(appointment.id!, data.receiptNumber, data.amount);
     setShowPaymentForm(false);
   };
 
@@ -814,7 +814,7 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
                         <button onClick={() => setShowConfirmForm(false)} className="px-3 py-1.5 text-yellow-700 text-sm font-bold hover:bg-yellow-100 rounded">Cancelar</button>
                         <button 
                             disabled={!confirmationMethod}
-                            onClick={() => onConfirmPhone(appointment.id!, confirmationMethod)}
+                            onClick={async () => { await onConfirmPhone(appointment.id!, confirmationMethod); setShowConfirmForm(false); }}
                             className="px-4 py-1.5 bg-yellow-600 text-white text-sm font-bold rounded shadow-sm hover:bg-yellow-700 disabled:opacity-50"
                         >
                             Guardar Confirmación

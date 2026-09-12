@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useForm, FormProvider } from 'react-hook-form';
 import {
   Loader2, CheckCircle, Plus, AlertTriangle,
@@ -8,7 +8,7 @@ import {
   X, Video, Users
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { collection, addDoc, doc, Timestamp, updateDoc, query, where, getDocs, DocumentSnapshot, runTransaction, orderBy } from 'firebase/firestore';
+import { collection, addDoc, doc, Timestamp, updateDoc, query, where, getDocs, DocumentSnapshot, runTransaction, orderBy, onSnapshot, limit, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -174,6 +174,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
   const [residentAppointments, setResidentAppointments] = useState<Appointment[]>([]);
   const [searchAppointments, setSearchAppointments] = useState<Appointment[] | null>(null);
   const [isLoadingSearch, setIsLoadingSearch] = useState(false);
+  const [isLoadingAgenda, setIsLoadingAgenda] = useState(true);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [agendaPage, setAgendaPage] = useState(1);
   const [agendaDateFilter, setAgendaDateFilter] = useState('');
@@ -267,6 +268,19 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
       try {
         const s = await doctorScheduleService.getGlobalSettings();
         setAllowDoctorSelfManage(s.allowDoctorSelfManage);
+        // Quality report check for admins (uses same settings doc)
+        if (isAdmin) {
+          const reportTime = s.qualityReportTime || '16:00';
+          const [h, m] = reportTime.split(':').map(Number);
+          const now = new Date();
+          if (now.getHours() > h || (now.getHours() === h && now.getMinutes() >= m)) {
+            const today = now.toISOString().split('T')[0];
+            const lastReviewed = localStorage.getItem('qualityReport_lastReviewed');
+            if (lastReviewed !== today) {
+              setShowQualityReport(true);
+            }
+          }
+        }
       } catch (e) {
         console.error('Error loading doctor schedule settings', e);
       }
@@ -274,7 +288,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
 
     loadAllUsers();
     loadSettings();
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
     if (activeView === 'patients') {
@@ -286,6 +300,11 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     return () => {
       if (consultationTimerRef.current !== null) {
         window.clearInterval(consultationTimerRef.current);
+      }
+      // Marcar consulta activa como abandoned si el doctor cierra sesión o navega away
+      if (currentConsultationId && user?.uid) {
+        const ref = doc(db, 'consultations', currentConsultationId);
+        updateDoc(ref, { status: 'abandoned' }).catch(() => {});
       }
     };
   }, []);
@@ -309,31 +328,6 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
       localStorage.setItem(draftKey, JSON.stringify(formValues));
     }
   }, [formValues, currentConsultationId, step]);
-
-  // Quality Report Modal - auto-open at configured time for admins
-  useEffect(() => {
-    if (!isAdmin) return;
-    const checkQualityReportTime = async () => {
-      try {
-        const settings = await doctorScheduleService.getGlobalSettings();
-        const reportTime = settings.qualityReportTime || '16:00';
-        const [h, m] = reportTime.split(':').map(Number);
-        const now = new Date();
-        if (now.getHours() > h || (now.getHours() === h && now.getMinutes() >= m)) {
-          const today = now.toISOString().split('T')[0];
-          const lastReviewed = localStorage.getItem('qualityReport_lastReviewed');
-          if (lastReviewed !== today) {
-            setShowQualityReport(true);
-          }
-        }
-      } catch (e) {
-        console.error('Error checking quality report time:', e);
-      }
-    };
-    checkQualityReportTime();
-    const interval = setInterval(checkQualityReportTime, 60000);
-    return () => clearInterval(interval);
-  }, [isAdmin]);
 
   useEffect(() => {
     if (!currentPatient) {
@@ -455,14 +449,158 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     }
   };
 
+  // Suscripción en tiempo real a las citas (reemplaza polling de 60s)
   useEffect(() => {
-    if (agendaViewMode === 'list') {
-      const useResidentList = isResident;
-      fetchAgendaPage(useResidentList);
-      const interval = setInterval(() => fetchAgendaPage(useResidentList), 60000);
-      return () => clearInterval(interval);
+    if (agendaViewMode !== 'list') return;
+
+    setIsLoadingAgenda(true);
+    const filterId = isDoctor ? user.uid : undefined;
+    const { start, end } = getAgendaDateRange(agendaDateFilter);
+    const useResidentList = isResident;
+
+    let baseConstraints: any[] = [
+      where('date', '>=', Timestamp.fromDate(start)),
+      orderBy('date', 'asc'),
+      limit(200)
+    ];
+    if (end) {
+      baseConstraints.splice(1, 0, where('date', '<=', Timestamp.fromDate(end)));
     }
-  }, [user.uid, isDoctor, isAdmin, isResident, agendaViewMode, agendaDateFilter]);
+    if (filterId) {
+      baseConstraints.unshift(where('doctorId', '==', filterId));
+    }
+
+    const q = query(collection(db, 'appointments'), ...baseConstraints);
+
+    const unsubscribe = onSnapshot(q, async (snapshot) => {
+      // Primera pasada: procesar fechas y recopilar IDs de pacientes desconocidos
+      const unknownPatientIds = new Set<string>();
+      const rawApps = snapshot.docs.map(docSnap => {
+        const app = { id: docSnap.id, ...docSnap.data() } as Appointment;
+        const pName = app.patientName;
+        if ((!pName || pName === 'Desconocido') && app.patientId) {
+          const inList = allPatients.find(p => p.id === app.patientId);
+          if (inList) {
+            app.patientName = inList.fullName;
+          } else {
+            unknownPatientIds.add(app.patientId);
+          }
+        }
+        return {
+          ...app,
+          date: app.date instanceof Timestamp ? app.date.toDate() : new Date(app.date),
+          endDate: app.endDate instanceof Timestamp ? app.endDate.toDate() : new Date(app.endDate),
+          createdAt: app.createdAt instanceof Timestamp ? app.createdAt.toDate() : app.createdAt
+        };
+      });
+
+      // Batch query para resolver nombres desconocidos (chunks de 30) — NO BLOQUEA el state update
+      if (unknownPatientIds.size > 0) {
+        try {
+          const ids = Array.from(unknownPatientIds);
+          const chunks: string[][] = [];
+          for (let i = 0; i < ids.length; i += 30) {
+            chunks.push(ids.slice(i, i + 30));
+          }
+          const patientSnaps = await Promise.all(
+            chunks.map(chunk => getDocs(query(collection(db, 'patients'), where('__name__', 'in', chunk), limit(30))))
+          );
+          const patientMap = new Map<string, string>();
+          patientSnaps.forEach(snap => {
+            snap.docs.forEach(d => {
+              const data = d.data() as any;
+              if (data.fullName) patientMap.set(d.id, data.fullName);
+            });
+          });
+
+          // Segunda pasada: resolver nombres (solo client-side, sin write-back)
+          rawApps.forEach(app => {
+            if ((!app.patientName || app.patientName === 'Desconocido') && app.patientId) {
+              const resolved = patientMap.get(app.patientId);
+              if (resolved) {
+                app.patientName = resolved;
+              }
+            }
+          });
+        } catch (nameErr) {
+          console.error("Error resolving patient names in agenda snapshot:", nameErr);
+        }
+      }
+
+      const processedApps = rawApps.map(app => ({
+        ...app,
+        patientName: app.patientName || 'Desconocido'
+      }));
+
+      if (useResidentList) {
+        setResidentAppointments(processedApps);
+      } else {
+        setTodaysAppointments(processedApps);
+      }
+      setAgendaPage(1);
+      setIsLoadingAgenda(false);
+    }, (error) => {
+      console.error("Error in agenda snapshot:", error);
+    });
+
+    return () => unsubscribe();
+  }, [user.uid, isDoctor, isResident, agendaViewMode, agendaDateFilter]);
+
+  // One-time background fix: resolve patient names in Firestore AFTER initial load settles
+  // This avoids the write-back cascade inside onSnapshot
+  const hasFixedNamesRef = useRef(false);
+  useEffect(() => {
+    if (hasFixedNamesRef.current) return;
+    if (todaysAppointments.length === 0) return;
+    const unknowns = todaysAppointments.filter(a =>
+      (!a.patientName || a.patientName === 'Desconocido') && a.patientId
+    );
+    if (unknowns.length === 0) return;
+    hasFixedNamesRef.current = true;
+    const timer = setTimeout(() => {
+      unknowns.forEach(a => {
+        appointmentService.resolveAndFixPatientName(a.id!, a.patientId!);
+      });
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [todaysAppointments]);
+
+  // Auto-cierre de consultas stale (>24h sin finalizar)
+  const hasCleanedStaleRef = useRef(false);
+  useEffect(() => {
+    if (hasCleanedStaleRef.current) return;
+    if (!user?.uid) return;
+    hasCleanedStaleRef.current = true;
+
+    const cleanupStaleConsultations = async () => {
+      try {
+        const twentyFourHoursAgo = Date.now() - (24 * 60 * 60 * 1000);
+        const q = query(
+          collection(db, 'consultations'),
+          where('doctorId', '==', user.uid),
+          where('status', '==', 'in_progress'),
+          where('date', '<', twentyFourHoursAgo),
+          limit(50)
+        );
+        const snap = await getDocs(q);
+        if (snap.empty) return;
+
+        const batch = writeBatch(db);
+        snap.docs.forEach(d => {
+          batch.update(doc(db, 'consultations', d.id), {
+            status: 'abandoned'
+          });
+        });
+        await batch.commit();
+
+        toast.info(`Se cerraron ${snap.size} consulta(s) que excedieron 24h sin finalizar. No contabilizan como horas trabajadas.`, { duration: 8000 });
+      } catch (err) {
+        console.error("Error cleaning stale consultations:", err);
+      }
+    };
+
+    cleanupStaleConsultations();
+  }, [user?.uid]);
 
   // SEARCH EN FIRESTORE (sin filtro de fecha)
   useEffect(() => {
@@ -477,9 +615,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     setIsLoadingSearch(true);
     searchDebounceRef.current = setTimeout(async () => {
       try {
-        const filterId = isDoctor ? user.uid : undefined;
-        let constraints: any[] = [orderBy('date', 'asc')];
-        if (filterId) constraints.push(where('doctorId', '==', filterId));
+        let constraints: any[] = [orderBy('date', 'desc'), limit(500)];
 
         const q = query(collection(db, 'appointments'), ...constraints);
         const snap = await getDocs(q);
@@ -633,7 +769,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
       }
 
       // setStep(1); // COMENTADO: Anteriormente iniciaba en Diagnóstico
-      setStep(2); // NUEVO: Inicia directamente en Receta (que ahora incluye diagnóstico)
+      setStep(1); // Inicia en Cuaderno (consultas anteriores)
       setIsCuadernoExpanded(true);
 
     } catch (e) {
@@ -684,7 +820,6 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
         createdBy: user.uid
       });
       toast.success("Cita agendada correctamente");
-      await fetchAgendaPage(isResident);
       setShowCreateAppointmentModal(false);
       setPreSelectedPatientId(null);
     } catch (error: any) {
@@ -944,33 +1079,33 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     } catch (e) { toast.error("Error al finalizar"); } finally { setIsSaving(false); }
   };
 
-  const filteredAppointments = todaysAppointments.filter(appt => {
-    // Doctor: mostrar TODAS las citas excepto canceladas y no_show.
-    // Antes solo mostraba 'resident_intake', 'in_progress', 'paid_checked_in',
-    // lo cual ocultaba citas con status 'scheduled' y 'confirmed_phone'.
+  const normalizeSearch = useCallback((value: string) =>
+    value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim(), []);
+
+  const filteredAppointments = useMemo(() => todaysAppointments.filter(appt => {
     if (isDoctor) return appt.status !== 'cancelled' && appt.status !== 'no_show';
-    // Temporal: deshabilitamos bandeja operativa de enfermeria.
     if (isNurse) return ENABLE_NURSE_RESIDENT_FLOW && (appt.status === 'paid_checked_in' || appt.status === 'in_progress' || appt.status === 'completed');
     if (isReceptionist || isAdmin) return true;
     return false;
-  });
+  }), [todaysAppointments, isDoctor, isNurse, isReceptionist, isAdmin]);
 
-  const normalizeSearch = (value: string) =>
-    value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  const normalizedAgendaSearch = useMemo(() => normalizeSearch(agendaSearchTerm), [agendaSearchTerm, normalizeSearch]);
 
-  const baseAppointments = searchAppointments
-    ?? ((ENABLE_NURSE_RESIDENT_FLOW && isResident) ? residentAppointments : filteredAppointments);
-  const normalizedAgendaSearch = normalizeSearch(agendaSearchTerm);
-  const searchedAppointments = searchAppointments
+  const baseAppointments = useMemo(() =>
+    searchAppointments ?? ((ENABLE_NURSE_RESIDENT_FLOW && isResident) ? residentAppointments : filteredAppointments),
+    [searchAppointments, ENABLE_NURSE_RESIDENT_FLOW, isResident, residentAppointments, filteredAppointments]);
+
+  const searchedAppointments = useMemo(() => searchAppointments
     ? baseAppointments.filter(appt => {
         if (!normalizedAgendaSearch) return true;
         const haystack = normalizeSearch(`${appt.patientName || ''} ${appt.doctorName || ''}`);
         return haystack.includes(normalizedAgendaSearch);
       })
-    : baseAppointments;
+    : baseAppointments,
+    [baseAppointments, searchAppointments, normalizedAgendaSearch, normalizeSearch]);
 
   // Orden inteligente para search: futuras cercanas primero, luego pasadas recientes
-  const sortedAppointments = searchAppointments
+  const sortedAppointments = useMemo(() => searchAppointments
     ? [...searchedAppointments].sort((a, b) => {
         const now = new Date();
         const dateA = a.date instanceof Date ? a.date : new Date(a.date);
@@ -981,10 +1116,11 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
         if (!aIsPast && !bIsPast) return dateA.getTime() - dateB.getTime();
         return aIsPast ? 1 : -1;
       })
-    : searchedAppointments;
+    : searchedAppointments,
+    [searchAppointments, searchedAppointments]);
 
-  const totalPages = Math.ceil(sortedAppointments.length / AGENDA_PAGE_SIZE) || 1;
-  const listAppointments = sortedAppointments.slice((agendaPage - 1) * AGENDA_PAGE_SIZE, agendaPage * AGENDA_PAGE_SIZE);
+  const totalPages = useMemo(() => Math.ceil(sortedAppointments.length / AGENDA_PAGE_SIZE) || 1, [sortedAppointments]);
+  const listAppointments = useMemo(() => sortedAppointments.slice((agendaPage - 1) * AGENDA_PAGE_SIZE, agendaPage * AGENDA_PAGE_SIZE), [sortedAppointments, agendaPage]);
 
   const handleToggleNurseFlow = async (appt: Appointment) => {
     if (!ENABLE_NURSE_RESIDENT_FLOW) {
@@ -1150,6 +1286,104 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
     setSelectedPatient(updated);
     setPatientList(prev => prev.map(p => (p.id === updated.id ? updated : p)));
   };
+
+  // --- Callbacks memoizados para evitar re-renders innecesarios en hijos ---
+  const handleOpenAppointmentDetails = useCallback((appt: Appointment) => {
+    setSelectedAppointment(appt);
+    setShowAppointmentDetailsModal(true);
+  }, []);
+
+  const handleCloseAppointmentDetails = useCallback(() => {
+    setShowAppointmentDetailsModal(false);
+    setSelectedAppointment(null);
+  }, []);
+
+  const handleViewConsultationSummary = useCallback(async (appt: Appointment) => {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const q = query(
+      collection(db, 'consultations'),
+      where('patientId', '==', appt.patientId),
+      where('status', 'in', ['finished', 'delivered']),
+      where('date', '>=', startOfDay.getTime())
+    );
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      const doc = snap.docs[0];
+      goToDetail({ id: doc.id, ...doc.data() } as Consultation);
+    } else {
+      toast.error("No se encontró el detalle de la consulta de hoy");
+    }
+  }, [db, goToDetail]);
+
+  const handleClearDateFilter = useCallback(() => setAgendaDateFilter(''), []);
+
+  const handleConfirmPhone = useCallback(async (id: string, method: string) => {
+    const loadingToast = toast.loading("Confirmando...");
+    try {
+      await appointmentService.confirmByPhone(id, user.uid, method);
+      toast.success("Cita confirmada", { id: loadingToast });
+      setSelectedAppointment(prev => prev?.id === id ? { ...prev, status: 'confirmed_phone' as any } : prev);
+      setShowAppointmentDetailsModal(false);
+    } catch (e: any) {
+      console.error(e);
+      toast.error("Error al confirmar cita", { id: loadingToast });
+    }
+  }, [user.uid]);
+
+  const handleRegisterPayment = useCallback(async (id: string, receipt: string, amount: number) => {
+    const loadingToast = toast.loading("Registrando pago...");
+    try {
+      await appointmentService.registerPayment(id, user.uid, receipt, amount);
+      toast.success("Pago registrado", { id: loadingToast });
+      setSelectedAppointment(prev => prev?.id === id ? { ...prev, status: 'paid_checked_in' as any } : prev);
+      setShowAppointmentDetailsModal(false);
+    } catch (e: any) {
+      console.error(e);
+      toast.error("Error al registrar pago", { id: loadingToast });
+    }
+  }, [user.uid]);
+
+  const handleCancelAppointment = useCallback(async (id: string, reason: string) => {
+    const loadingToast = toast.loading("Cancelando...");
+    try {
+      await Promise.race([
+        (async () => {
+          if (reason === 'no_show_internal') {
+            await appointmentService.markNoShow(id);
+          } else {
+            await appointmentService.cancelAppointment(id, reason);
+          }
+        })(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout-Firebase')), 5000))
+      ]);
+      toast.success(reason === 'no_show_internal' ? "Marcada como no se presentó" : "Cita cancelada", { id: loadingToast });
+      setShowAppointmentDetailsModal(false);
+    } catch (e: any) {
+      console.error(e);
+      const errMsg = e?.message || '';
+      toast.error(errMsg.includes('Quota') || errMsg.includes('Timeout') ? "Error: Cuota excedida o red lenta." : "Error al cancelar cita", { id: loadingToast });
+    }
+  }, []);
+
+  const handleUpdateAppointment = useCallback(async (id: string, updates: any) => {
+    try {
+      await appointmentService.updateAppointment(id, updates, {
+        editorId: user.uid,
+        editorName: user.name,
+      });
+      toast.success("Cita actualizada");
+      setShowAppointmentDetailsModal(false);
+    } catch (error) {
+      console.error("Error al actualizar cita", error);
+      toast.error("No se pudieron guardar los cambios de la cita. Verifique permisos.");
+    }
+  }, [user.uid, user.name]);
+
+  const handleCloseCreateModal = useCallback(() => {
+    setShowCreateAppointmentModal(false);
+    setPreSelectedPatientId(null);
+  }, []);
 
   return (
     <MainLayout
@@ -1424,33 +1658,27 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
 
             <FormProvider {...methods}>
               <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="bg-white rounded-3xl shadow-xl border border-slate-200 p-4 lg:p-8">
-                {/* {step === 1 && <StepDiagnosis patient={currentPatient} currentUser={user} />} */}
-                {step === 2 && (
+                {step === 1 && (
+                  <div>
+                    <div className="flex items-center gap-2 mb-4">
+                      <Book className="w-5 h-5 text-brand-600" />
+                      <h3 className="text-lg font-bold text-slate-800">Consultas Anteriores del Paciente</h3>
+                    </div>
+                    <Cuaderno patient={currentPatient} currentUser={user} showHeader={false} />
+                  </div>
+                )}
+                {step === 2 && <StepDiagnosis patient={currentPatient} currentUser={user} />}
+                {step === 3 && (
                   <StepPrescription currentUser={user} />
                 )}
-                {/* {step === 3 && (
-                  <StepExams
-                    userSpecialties={user.specialties || (user.specialty ? [user.specialty] : [])}
-                    patient={currentPatient}
-                    appointmentType={currentConsultationType}
-                  />
-                )}
-                {step === 4 && <StepFinalize
-                  currentUser={user}
-                  hasUnseenImportantNotices={hasUnseenImportantNotices}
-                  onFinish={methods.handleSubmit(async (d) => {
-                    // Logic already moved up
-                  })} isSaving={isSaving} />} */}
-
-                {/* STEP 3 & 4 DESACTIVADOS TEMPORALMENTE — NO ELIMINAR
-                {step === 3 && (
-                  <StepExams
-                    userSpecialties={user.specialties || (user.specialty ? [user.specialty] : [])}
-                    patient={currentPatient}
-                    appointmentType={currentConsultationType}
-                  />
-                )}
                 {step === 4 && (
+                  <StepExams
+                    userSpecialties={user.specialties || (user.specialty ? [user.specialty] : [])}
+                    patient={currentPatient}
+                    appointmentType={currentConsultationType}
+                  />
+                )}
+                {step === 5 && (
                   <StepFinalize
                     currentUser={user}
                     hasUnseenImportantNotices={hasUnseenImportantNotices}
@@ -1540,7 +1768,6 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                         setLastFinishedPatient(currentPatient);
                         setCurrentPatient(null); setCurrentConsultationType(undefined); setCurrentModality(undefined);
                         setCurrentAppointmentId(null); setCurrentAppointmentDate(null); setStep(0); methods.reset(); setShowSuccessModal(true);
-                        fetchAgendaPage(isResident);
                       } catch (e) {
                         console.error("Error CRÍTICO al guardar consulta:", e);
                         if (e && typeof e === 'object' && 'code' in e) toast.error(`Error de base de datos: ${(e as any).code}`);
@@ -1550,7 +1777,6 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                     })}
                   />
                 )}
-                FIN STEP 3 & 4 DESACTIVADOS */}
 
                 {/* Navegación */}
                 {nextDisabled && (
@@ -1565,96 +1791,63 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                     setCurrentConsultationType(undefined);
                     setCurrentModality(undefined);
                   }} className="px-6 py-2 border rounded-xl font-bold hover:bg-slate-50 transition">Cancelar / Salir</button>
+                  {step === 1 && (
+                    <button
+                      onClick={() => setStep(2)}
+                      className="px-8 py-3 bg-brand-600 text-white rounded-xl font-bold text-lg hover:bg-brand-700 shadow-lg transition-colors flex items-center gap-2"
+                    >
+                      Siguiente →
+                    </button>
+                  )}
                   {step === 2 && (
                     <button
+                      onClick={() => setStep(3)}
+                      className="px-8 py-3 bg-brand-600 text-white rounded-xl font-bold text-lg hover:bg-brand-700 shadow-lg transition-colors flex items-center gap-2"
+                    >
+                      Siguiente →
+                    </button>
+                  )}
+                  {step === 3 && (
+                    <button
                       onClick={methods.handleSubmit(async (d) => {
-                        if (currentAppointmentDate) {
-                          const today = new Date();
-                          today.setHours(0, 0, 0, 0);
-                          const apptDay = new Date(currentAppointmentDate);
-                          apptDay.setHours(0, 0, 0, 0);
-                          if (apptDay > today) {
-                            const fechaStr = apptDay.toLocaleDateString('es-GT', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
-                            toast.error(`No se puede finalizar: la cita es para el ${fechaStr}. Solo puede finalizar el día de la cita o después.`);
-                            return;
-                          }
-                        }
                         setIsSaving(true);
                         try {
                           const consultationRef = doc(db, 'consultations', currentConsultationId!);
                           const raw = d as any;
                           const { specialtyData, ...rest } = raw;
-                          let finalNoPrescriptionReasonCategory = null;
-                          if (rest.noPrescriptionReasonText?.trim() && (!rest.prescription || rest.prescription.length === 0)) {
-                            try {
-                              const { classifyNoPrescriptionReason } = await import('../services/geminiService.ts');
-                              finalNoPrescriptionReasonCategory = await classifyNoPrescriptionReason(rest.noPrescriptionReasonText);
-                            } catch (e) { finalNoPrescriptionReasonCategory = "Otra razón no clasificada"; }
-                          } else { rest.noPrescriptionReasonText = null; }
                           const groups: PrescriptionGroup[] = rest.prescriptionGroups || [];
                           const allItems: PrescriptionItem[] = [];
                           groups.forEach(g => { if (g.items) allItems.push(...g.items); });
                           rest.prescription = allItems;
-                          const finishedData: any = {
-                            status: 'finished' as const, ...rest,
-                            noPrescriptionReasonCategory: finalNoPrescriptionReasonCategory,
+                          const dataToSave: any = {
+                            ...rest,
                             specialtyFormId: rest.specialtyFormId || null,
                             specialtyFormName: rest.specialtyFormName || null,
                             specialtyData: rest.specialtyData || {},
-                          printedDocs: { prescription: false, labs: false, report: false, resonanceOrders: false, eegOrders: false, medicalNote: false }
                           };
-                          if (Array.isArray(finishedData.prescription) && finishedData.prescription.length > 0) {
-                            finishedData.prescriptionNumber = await generateUniquePrescriptionNumber();
-                          } else { finishedData.prescriptionNumber = null; }
-                          Object.keys(finishedData).forEach(key => { if (finishedData[key] === undefined) finishedData[key] = null; });
-                          await updateDoc(consultationRef, finishedData);
-                          try {
-                            const { createPrescriptionReviewsForConsultation } = await import('../services/prescriptionReviewService');
-                            await createPrescriptionReviewsForConsultation({ ...finishedData, id: currentConsultationId } as any);
-                          } catch (reviewError) { console.warn('Could not create prescription reviews:', reviewError); }
-                          if (currentAppointmentId) {
-                            try { await appointmentService.completeAppointment(currentAppointmentId); setTodaysAppointments(prev => prev.map(a => a.id === currentAppointmentId ? { ...a, status: 'completed' } : a)); }
-                            catch (err) { console.error("Error al marcar cita como completada", err); }
-                          }
-                          const notificationPayload = { ...finishedData, patientName: currentPatient!.fullName, id: currentConsultationId } as Consultation;
-                          await notifyConsultationFinished(notificationPayload, user.name);
-                          try {
-                            if (finishedData.followUpRequired && finishedData.followUpDays && finishedData.followUpEstimatedDate) {
-                              await notifyReceptionFollowUp({ ...notificationPayload, followUpRequired: true } as Consultation, user.name, finishedData.followUpDays, new Date(finishedData.followUpEstimatedDate));
-                            } else {
-                              const textSources: string[] = [];
-                              if (finishedData.diagnosis) textSources.push(finishedData.diagnosis);
-                              if (finishedData.followUpText) textSources.push(finishedData.followUpText);
-                              if (finishedData.prescriptionNotes) textSources.push(finishedData.prescriptionNotes);
-                              if (finishedData.followUpRequestText) textSources.push(finishedData.followUpRequestText);
-                              const combinedText = textSources.join('\n\n');
-                              if (combinedText.trim().length > 0) {
-                                const { analyzeFollowUpIntent } = await import('../services/geminiService.ts');
-                                const analysis = await analyzeFollowUpIntent(combinedText);
-                                if (analysis.hasFollowUp && analysis.days && analysis.days > 0) {
-                                  const baseDate = new Date(finishedData.date || Date.now());
-                                  const followUpDate = new Date(baseDate.getTime() + analysis.days * 24 * 60 * 60 * 1000);
-                                  await notifyReceptionFollowUp({ ...notificationPayload, followUpRequired: true } as Consultation, user.name, analysis.days, followUpDate);
-                                }
-                              }
-                            }
-                          } catch (aiError) { console.error("Follow-up analysis error", aiError); }
-                          setLastFinishedConsultation({ ...finishedData, patientName: currentPatient!.fullName } as Consultation);
-                          setLastFinishedPatient(currentPatient);
-                          setCurrentPatient(null); setCurrentConsultationType(undefined); setCurrentModality(undefined);
-                          setCurrentAppointmentId(null); setCurrentAppointmentDate(null); setStep(0); methods.reset(); setShowSuccessModal(true);
-                          fetchAgendaPage(isResident);
+                          if (Array.isArray(dataToSave.prescription) && dataToSave.prescription.length > 0) {
+                            dataToSave.prescriptionNumber = await generateUniquePrescriptionNumber();
+                          } else { dataToSave.prescriptionNumber = null; }
+                          Object.keys(dataToSave).forEach(key => { if (dataToSave[key] === undefined) dataToSave[key] = null; });
+                          await updateDoc(consultationRef, dataToSave);
+                          setStep(4);
                         } catch (e) {
-                          console.error("Error CRÍTICO al guardar consulta:", e);
-                          if (e && typeof e === 'object' && 'code' in e) toast.error(`Error de base de datos: ${(e as any).code}`);
-                          else if (e instanceof Error) toast.error(`Error: ${e.message}`);
-                          else toast.error("Error al guardar (revise consola).");
+                          console.error("Error al guardar receta:", e);
+                          toast.error("Error al guardar. Intente de nuevo.");
                         } finally { setIsSaving(false); }
                       })}
                       disabled={nextDisabled || isSaving}
-                      className="px-8 py-3 bg-emerald-600 text-white rounded-xl font-bold text-lg hover:bg-emerald-700 shadow-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+                      className="px-8 py-3 bg-brand-600 text-white rounded-xl font-bold text-lg hover:bg-brand-700 shadow-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
                     >
-                      {isSaving ? 'Guardando...' : 'Finalizar Consulta'}
+                      {isSaving ? 'Guardando...' : 'Siguiente →'}
+                    </button>
+                  )}
+                  {step === 4 && (
+                    <button
+                      onClick={() => setStep(5)}
+                      className="px-8 py-3 bg-brand-600 text-white rounded-xl font-bold text-lg hover:bg-brand-700 shadow-lg transition-colors flex items-center gap-2"
+                    >
+                      Siguiente →
                     </button>
                   )}
                 </div>
@@ -1721,44 +1914,25 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
                   <AgendaListView
                     appointments={listAppointments}
                     isLoadingSearch={isLoadingSearch}
+                    isLoadingAgenda={isLoadingAgenda}
                     isDoctor={isDoctor}
                     isResident={isResident}
                     isNurse={isNurse}
                     isReceptionist={isReceptionist}
                     isAdmin={isAdmin}
                     isSaving={isSaving}
-                    onOpenDetails={(appt) => {
-                      setSelectedAppointment(appt);
-                      setShowAppointmentDetailsModal(true);
-                    }}
+                    onOpenDetails={handleOpenAppointmentDetails}
                     onOpenNurseIntake={handleOpenResidentIntake}
                     onOpenResidentClinical={handleOpenResidentClinical}
                     onStartConsultation={handleStartConsultation}
                     onToggleNurseFlow={handleToggleNurseFlow}
-                    onViewSummary={async (appt) => {
-                      const startOfDay = new Date();
-                      startOfDay.setHours(0, 0, 0, 0);
-
-                      const q = query(
-                        collection(db, 'consultations'),
-                        where('patientId', '==', appt.patientId),
-                        where('status', 'in', ['finished', 'delivered']),
-                        where('date', '>=', startOfDay.getTime())
-                      );
-                      const snap = await getDocs(q);
-                      if (!snap.empty) {
-                        const doc = snap.docs[0];
-                        goToDetail({ id: doc.id, ...doc.data() } as Consultation);
-                      } else {
-                        toast.error("No se encontró el detalle de la consulta de hoy");
-                      }
-                    }}
+                    onViewSummary={handleViewConsultationSummary}
                     pagination={agendaPagination}
                     searchTerm={agendaSearchTerm}
                     onSearchTermChange={setAgendaSearchTerm}
                     dateFilter={agendaDateFilter}
                     onDateFilterChange={setAgendaDateFilter}
-                    onClearDateFilter={() => setAgendaDateFilter('')}
+                    onClearDateFilter={handleClearDateFilter}
                     enableNurseResidentFlow={ENABLE_NURSE_RESIDENT_FLOW}
                   />
                 ) : agendaViewMode === 'calendar' ? (
@@ -1777,7 +1951,7 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
       {/* MODALES */}
       <CreateAppointmentModal
         isOpen={showCreateAppointmentModal}
-        onClose={() => { setShowCreateAppointmentModal(false); setPreSelectedPatientId(null); }}
+        onClose={handleCloseCreateModal}
         onSubmit={handleCreateAppointment}
         patients={allPatients}
         doctors={allDoctors}
@@ -1959,82 +2133,15 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
 
       <AppointmentDetailsModal
         isOpen={showAppointmentDetailsModal}
-        onClose={() => {
-          setShowAppointmentDetailsModal(false);
-          setSelectedAppointment(null);
-        }}
+        onClose={handleCloseAppointmentDetails}
         appointment={selectedAppointment}
         userRole={user.role}
         currentUser={user}
         users={allUsers}
-        onConfirmPhone={async (id, method) => {
-          const loadingToast = toast.loading("Confirmando...");
-          try {
-            await Promise.race([
-              appointmentService.confirmByPhone(id, user.uid, method),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout-Firebase')), 5000))
-            ]);
-            toast.success("Cita confirmada", { id: loadingToast });
-            fetchAgendaPage(isResident);
-            setShowAppointmentDetailsModal(false);
-          } catch (e: any) {
-            console.error(e);
-            const errMsg = e?.message || '';
-            toast.error(errMsg.includes('Quota') || errMsg.includes('Timeout') ? "Error: Cuota excedida o red lenta." : "Error al confirmar cita", { id: loadingToast });
-          }
-        }}
-        onRegisterPayment={async (id, receipt, amount) => {
-          const loadingToast = toast.loading("Registrando pago...");
-          try {
-            await Promise.race([
-              appointmentService.registerPayment(id, user.uid, receipt, amount),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout-Firebase')), 5000))
-            ]);
-            toast.success("Pago registrado", { id: loadingToast });
-            fetchAgendaPage(isResident);
-            setShowAppointmentDetailsModal(false);
-          } catch (e: any) {
-            console.error(e);
-            const errMsg = e?.message || '';
-            toast.error(errMsg.includes('Quota') || errMsg.includes('Timeout') ? "Error: Cuota excedida o red lenta." : "Error al registrar pago", { id: loadingToast });
-          }
-        }}
-        onCancel={async (id, reason) => {
-          const loadingToast = toast.loading("Cancelando...");
-          try {
-            await Promise.race([
-              (async () => {
-                if (reason === 'no_show_internal') {
-                  await appointmentService.markNoShow(id);
-                } else {
-                  await appointmentService.cancelAppointment(id, reason);
-                }
-              })(),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout-Firebase')), 5000))
-            ]);
-            toast.success(reason === 'no_show_internal' ? "Marcada como no se presentó" : "Cita cancelada", { id: loadingToast });
-            fetchAgendaPage(isResident);
-            setShowAppointmentDetailsModal(false);
-          } catch (e: any) {
-            console.error(e);
-            const errMsg = e?.message || '';
-            toast.error(errMsg.includes('Quota') || errMsg.includes('Timeout') ? "Error: Cuota excedida o red lenta." : "Error al cancelar cita", { id: loadingToast });
-          }
-        }}
-        onUpdateAppointment={async (id, updates) => {
-          try {
-            await appointmentService.updateAppointment(id, updates, {
-              editorId: user.uid,
-              editorName: user.name,
-            });
-            toast.success("Cita actualizada");
-            fetchAgendaPage(isResident);
-            setShowAppointmentDetailsModal(false);
-          } catch (error) {
-            console.error("Error al actualizar cita", error);
-            toast.error("No se pudieron guardar los cambios de la cita. Verifique permisos.");
-          }
-        }}
+        onConfirmPhone={handleConfirmPhone}
+        onRegisterPayment={handleRegisterPayment}
+        onCancel={handleCancelAppointment}
+        onUpdateAppointment={handleUpdateAppointment}
         // Temporal: no abrir modal de enfermeria desde detalle mientras el flujo este desactivado.
         onOpenResidentIntake={ENABLE_NURSE_RESIDENT_FLOW && user.role === 'nurse' && selectedAppointment
           ? () => handleOpenResidentIntake(selectedAppointment)
@@ -2054,7 +2161,6 @@ export const DoctorStation: React.FC<DoctorStationProps> = ({ user, onLogout }) 
           currentUser={user}
           onSaveComplete={() => {
             toast.success("Evaluación de la enfermera guardada");
-            fetchAgendaPage(isResident);
           }}
         />
       )}

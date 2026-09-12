@@ -3,6 +3,7 @@ import { Consultation, Patient, UserProfile, ReferralGroup, ResonanceOrder, EegO
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase/config.ts';
 import { LOGO_BASE64 } from '../data/assets.ts';
+import { logAuditAction } from './auditService.ts';
 import { LOGOLARGO_BASE64 } from '../data/assets.ts';
 import { specialtyFormsService } from './specialtyFormsService';
 import { translateSpecialtyLabel } from '../utils/specialtyTranslation';
@@ -1108,7 +1109,7 @@ export const generateResonanceOrdersPDF = async (
             doc.line(14, y + 1, 196, y + 1);
             doc.text(order.attentionNotes || "", 16, y);
             y += 7;
-            doc.text("Sírvase enviar los resultados a nuestras oficinas en zona 10.", 14, y);
+            doc.text(order.sendResultsTo ? `Sírvase enviar los resultados a: ${order.sendResultsTo}.` : "Sírvase enviar los resultados a nuestras oficinas en zona 10.", 14, y);
 
             y += 12;
             doc.text("Atentamente,", 105, y, { align: 'center' });
@@ -1169,6 +1170,7 @@ export const generateResonanceOrdersPDF = async (
         console.error("PDF Generation Error", error);
         alert("Error generando PDF de órdenes de resonancia.");
     }
+    await logAuditAction('system', "GENERATE_ORDER_PDF", `PDF de órdenes de resonancia generado para el paciente ${patient.fullName}`);
 };
 
 export const generateEegOrdersPDF = async (
@@ -1362,5 +1364,5 @@ export const generateEegOrdersPDF = async (
         console.error("PDF Generation Error", error);
         alert("Error generando PDF de órdenes de EEG.");
     }
-    //await logAuditAction( "GENERATE_ORDER_PDF", `PDF de órdenes de EEG generado para el paciente ${patient.fullName}`);
+    await logAuditAction('system', "GENERATE_ORDER_PDF", `PDF de órdenes de EEG generado para el paciente ${patient.fullName}`);
 };

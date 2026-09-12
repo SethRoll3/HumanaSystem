@@ -4,7 +4,7 @@ import { useState, useEffect } from 'react';
 import { LogOut, Activity, ClipboardList, Ticket, Menu, X, Bell, CheckCircle, ShieldCheck, Settings, AlertTriangle, Download, Check, Calendar, Users, Pill, FlaskConical } from 'lucide-react';
 import { UserProfile, AppNotification } from '../../types.ts';
 import { motion, AnimatePresence } from 'framer-motion';
-import { collection, query, where, onSnapshot, orderBy, doc, updateDoc } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, orderBy, doc, updateDoc, limit } from 'firebase/firestore';
 import { db } from '../../firebase/config.ts';
 import { getBackupSettings, generateSystemBackup } from '../../services/backupService.ts';
 import { toast } from 'sonner';
@@ -126,7 +126,7 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
   useEffect(() => {
     if (!canSeeNotifications) return;
     const notifRef = collection(db, 'notifications');
-    const q = query(notifRef, where('read', '==', false), orderBy('timestamp', 'desc'));
+    const q = query(notifRef, where('read', '==', false), orderBy('timestamp', 'desc'), limit(50));
     const unsubscribe = onSnapshot(q, (snapshot: any) => {
       const allNotifs = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as AppNotification));
       const filtered = allNotifs.filter((n: AppNotification) => {

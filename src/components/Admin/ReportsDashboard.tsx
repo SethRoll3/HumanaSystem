@@ -3,6 +3,7 @@ import { useMemo, useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
 import { Calendar, RefreshCw, Download, UploadCloud, BarChart3, Users, Pill, Stethoscope, FileSpreadsheet, ClipboardList, ShieldCheck, Activity, Clock, ChevronDown, ChevronRight, AlertTriangle, AlertCircle, CheckCircle2, Filter, Link2, Unlink, Wand2, Trash2, Check, X, Building2, Loader2, FlaskConical } from 'lucide-react';
+import { MedicalSpinner } from '../ui/MedicalSpinner';
 import { reportsService, MedicineCatalogItem } from '../../services/reportsService';
 import { pharmacySalesService, PharmacySalesReportMeta, PharmacySaleRow } from '../../services/pharmacySalesService';
 import { getAllMedicines, getPathologies, findMoleculeOverlapsFromPrescriptions, MoleculeOverlapReport } from '../../services/inventoryService';
@@ -12,7 +13,7 @@ import { Appointment, Consultation, Patient, PrescriptionItem, UserProfile, Doct
 import { gtDateToMs, msToGtDateStr } from '../../utils/gtTimezone';
 import { calculatePharmacyFillRate, calculateWeeklyFillRate } from '../../utils/pharmacyFillRate';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ComposedChart, Bar, BarChart, Line, Cell } from 'recharts';
-import { categorizeDiagnosis, loadAllCache, getRecentSubtypes, CategorizationResult } from '../../utils/diagnosisCategorization';
+import { categorizeDiagnosis, categorizeDiagnosisSync, loadAllCache, getRecentSubtypes, CategorizationResult } from '../../utils/diagnosisCategorization';
 import { CleanExternalMedicines } from './CleanExternalMedicines';
 import { generateMegaExcel, MegaExportData } from '../../utils/reportExportService';
 // @ts-ignore
@@ -104,6 +105,20 @@ const getAppointmentDurationMinutes = (appt: Appointment) => {
   return appt.consultationType === 'Nueva' ? 60 : 30;
 };
 
+const getRealDurationMinutes = (cons: any): number | null => {
+  if (!cons.finishedAt || !cons.date) return null;
+  const diff = (cons.finishedAt - cons.date) / 60000;
+  return diff > 0 ? diff : 0;
+};
+
+const getBillableMinutes = (cons: any, appt: Appointment | undefined): number => {
+  if (cons.status === 'abandoned') return 0;
+  const real = getRealDurationMinutes(cons);
+  if (real === null) return 0;
+  const estimated = appt ? getAppointmentDurationMinutes(appt) : (cons.consultationType === 'Nueva' ? 60 : 30);
+  return Math.min(real, estimated);
+};
+
 const downloadWorkbook = async (workbook: any, fileName: string) => {
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
@@ -175,6 +190,7 @@ export const ReportsDashboard: React.FC = () => {
   const [pharmacyDateStart, setPharmacyDateStart] = useState(getGuatemalaToday());
   const [pharmacyDateEnd, setPharmacyDateEnd] = useState(getGuatemalaToday());
   const [pharmacyConsultations, setPharmacyConsultations] = useState<Consultation[]>([]);
+  const [pharmacyPathologyFilter, setPharmacyPathologyFilter] = useState<string>('all');
   const [uploadingPharmacy, setUploadingPharmacy] = useState(false);
   const [showPharmacyUploadModal, setShowPharmacyUploadModal] = useState(false);
   const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
@@ -182,7 +198,7 @@ export const ReportsDashboard: React.FC = () => {
   const [uploadDateEnd, setUploadDateEnd] = useState(getGuatemalaToday());
   const [selectedMedicationForModal, setSelectedMedicationForModal] = useState<{name: string, isExternal: boolean} | null>(null);
   const [selectedMoleculeForModal, setSelectedMoleculeForModal] = useState<string | null>(null);
-  const [moleculeModalTab, setMoleculeModalTab] = useState<'internal' | 'external'>('internal');
+  const [moleculeModalTab, setMoleculeModalTab] = useState<'internal' | 'external' | 'doctors'>('internal');
 
   const [selectedDoctorId, setSelectedDoctorId] = useState('');
   const [selectedMedicineName, setSelectedMedicineName] = useState('');
@@ -222,6 +238,7 @@ export const ReportsDashboard: React.FC = () => {
 
   useEffect(() => {
     if (!selectedMoleculeForModal && !selectedMedicationForModal) return;
+    setMoleculeModalTab('internal');
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSelectedMoleculeForModal(null);
@@ -314,6 +331,7 @@ export const ReportsDashboard: React.FC = () => {
   };
 
   useEffect(() => {
+    setPharmacyPathologyFilter('all');
     refreshData();
   }, [startDate, endDate]);
 
@@ -530,14 +548,49 @@ export const ReportsDashboard: React.FC = () => {
     });
   }, [arrivedAppointments, consultations]);
 
+  // --- Filtro por patología en Farmacia ---
+  const consultationPathologyMap = useMemo(() => {
+    const map = new Map<string, string>();
+    consultations.forEach(c => {
+      const cat = categorizeDiagnosisSync(
+        c.diagnosis || c.reasonForConsultation,
+        pathologies
+      );
+      map.set(c.id || '', cat.category);
+    });
+    return map;
+  }, [consultations, pathologies]);
+
+  const availablePathologies = useMemo(() => {
+    const counts = new Map<string, number>();
+    consultations.forEach(c => {
+      const cat = categorizeDiagnosisSync(
+        c.diagnosis || c.reasonForConsultation,
+        pathologies
+      );
+      counts.set(cat.category, (counts.get(cat.category) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .filter(p => p.name !== 'Otro')
+      .sort((a, b) => b.count - a.count);
+  }, [consultations, pathologies]);
+
+  const filteredPharmacyConsultations = useMemo(() => {
+    if (pharmacyPathologyFilter === 'all') return consultations;
+    return consultations.filter(c =>
+      consultationPathologyMap.get(c.id || '') === pharmacyPathologyFilter
+    );
+  }, [consultations, consultationPathologyMap, pharmacyPathologyFilter]);
+
   const pharmacyFillRate = useMemo(() => {
-    return calculatePharmacyFillRate(consultations, inventoryWithStock);
-  }, [consultations, inventoryWithStock]);
+    return calculatePharmacyFillRate(filteredPharmacyConsultations, inventoryWithStock);
+  }, [filteredPharmacyConsultations, inventoryWithStock]);
 
   const weeklyFillRate = useMemo(() => {
     const range = getDateRange(startDate, endDate);
-    return calculateWeeklyFillRate(consultations, inventoryWithStock, range.start, range.end);
-  }, [consultations, inventoryWithStock, startDate, endDate]);
+    return calculateWeeklyFillRate(filteredPharmacyConsultations, inventoryWithStock, range.start, range.end);
+  }, [filteredPharmacyConsultations, inventoryWithStock, startDate, endDate]);
 
   const kpis = useMemo(() => {
     const totalConsultations = consultations.length;
@@ -1193,6 +1246,36 @@ export const ReportsDashboard: React.FC = () => {
     };
   }, [selectedMoleculeForModal, filteredPrescriptionItems, activeIngredientMap]);
 
+  // --- CALCULATION FOR MOLECULE DOCTORS MODAL ---
+  const selectedMoleculeDoctors = useMemo(() => {
+    if (!selectedMoleculeForModal) return [] as Array<{ doctorId: string; doctorName: string; specialty: string; count: number }>;
+
+    const matched = filteredPrescriptionItems.filter(item => {
+      const key = normalizeText(item.name || '');
+      const ai = activeIngredientMap.get(key) || item.activeIngredient;
+      return ai === selectedMoleculeForModal;
+    });
+
+    const doctorMap = new Map<string, { doctorId: string; doctorName: string; specialty: string; count: number }>();
+    matched.forEach(item => {
+      if (!item.doctorId) return;
+      const existing = doctorMap.get(item.doctorId);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const docProfile = doctors.find(d => d.uid === item.doctorId);
+        doctorMap.set(item.doctorId, {
+          doctorId: item.doctorId,
+          doctorName: item.doctorName || docProfile?.name || 'Desconocido',
+          specialty: docProfile?.specialty || docProfile?.specialties?.join(', ') || '',
+          count: 1
+        });
+      }
+    });
+
+    return Array.from(doctorMap.values()).sort((a, b) => b.count - a.count);
+  }, [selectedMoleculeForModal, filteredPrescriptionItems, activeIngredientMap, doctors]);
+
   const filteredMedicineStats = useMemo(() => {
     const medMap = new Map<string, number>();
     const internalMedMap = new Map<string, number>();
@@ -1284,23 +1367,83 @@ export const ReportsDashboard: React.FC = () => {
   const doctorStats = useMemo(() => {
     const doctorConsultations = consultations.filter(c => c.doctorId === selectedDoctorId);
     const doctorAppointments = appointments.filter(a => a.doctorId === selectedDoctorId);
-    const totalConsultations = doctorConsultations.length;
-    const newConsultations = doctorConsultations.filter(c => c.consultationType === 'Nueva').length;
-    const reConsultations = doctorConsultations.filter(c => c.consultationType === 'Reconsulta').length;
+    const finishedConsultations = doctorConsultations.filter(c => c.status === 'finished' || c.status === 'delivered');
+    const abandonedCount = doctorConsultations.filter(c => c.status === 'abandoned').length;
+    const totalConsultations = finishedConsultations.length;
+    const newConsultations = finishedConsultations.filter(c => c.consultationType === 'Nueva').length;
+    const reConsultations = finishedConsultations.filter(c => c.consultationType === 'Reconsulta').length;
 
-    const weeklyMinutes = new Map<string, { minutes: number; appointments: Appointment[] }>();
-    doctorAppointments.forEach(appt => {
-      const start = appointmentToDate(appt.date);
-      if (!start) return;
+    type WeekEntry = {
+      consultation: any;
+      appointment: Appointment | undefined;
+      realMinutes: number | null;
+      estimatedMinutes: number;
+      billableMinutes: number;
+      isAbandoned: boolean;
+      isOverTime: boolean;
+      isAtypical: boolean;
+    };
+    type WeekData = {
+      billableMinutes: number;
+      realMinutes: number;
+      estimatedMinutes: number;
+      entries: WeekEntry[];
+    };
+
+    const weeklyData = new Map<string, WeekData>();
+
+    // Process finished consultations (real time tracking)
+    finishedConsultations.forEach(cons => {
+      const start = new Date(cons.date);
       const weekKey = getIsoWeekKey(start);
-      const minutes = getAppointmentDurationMinutes(appt);
-      const current = weeklyMinutes.get(weekKey) || { minutes: 0, appointments: [] };
-      current.minutes += minutes;
-      current.appointments.push(appt);
-      weeklyMinutes.set(weekKey, current);
+      const appt = doctorAppointments.find(a => a.id === cons.appointmentId);
+      const estimated = appt ? getAppointmentDurationMinutes(appt) : (cons.consultationType === 'Nueva' ? 60 : 30);
+      const real = getRealDurationMinutes(cons);
+      const billable = getBillableMinutes(cons, appt);
+      const isOverTime = real !== null && real > estimated;
+      const isAtypical = real !== null && real < 2;
+
+      const current = weeklyData.get(weekKey) || { billableMinutes: 0, realMinutes: 0, estimatedMinutes: 0, entries: [] };
+      current.billableMinutes += billable;
+      current.realMinutes += real || 0;
+      current.estimatedMinutes += estimated;
+      current.entries.push({
+        consultation: cons,
+        appointment: appt,
+        realMinutes: real,
+        estimatedMinutes: estimated,
+        billableMinutes: billable,
+        isAbandoned: false,
+        isOverTime,
+        isAtypical
+      });
+      weeklyData.set(weekKey, current);
     });
-    const totalWeeks = weeklyMinutes.size || 1;
-    const avgWeeklyMinutes = Array.from(weeklyMinutes.values()).reduce((acc, val) => acc + val.minutes, 0) / totalWeeks;
+
+    // Process abandoned consultations (show in list but don't count)
+    doctorConsultations.filter(c => c.status === 'abandoned').forEach(cons => {
+      const start = new Date(cons.date);
+      const weekKey = getIsoWeekKey(start);
+      const appt = doctorAppointments.find(a => a.id === cons.appointmentId);
+      const estimated = appt ? getAppointmentDurationMinutes(appt) : (cons.consultationType === 'Nueva' ? 60 : 30);
+
+      const current = weeklyData.get(weekKey) || { billableMinutes: 0, realMinutes: 0, estimatedMinutes: 0, entries: [] };
+      current.entries.push({
+        consultation: cons,
+        appointment: appt,
+        realMinutes: null,
+        estimatedMinutes: estimated,
+        billableMinutes: 0,
+        isAbandoned: true,
+        isOverTime: false,
+        isAtypical: false
+      });
+      weeklyData.set(weekKey, current);
+    });
+
+    const totalWeeks = weeklyData.size || 1;
+    const totalBillableMinutes = Array.from(weeklyData.values()).reduce((acc, val) => acc + val.billableMinutes, 0);
+    const avgWeeklyMinutes = totalBillableMinutes / totalWeeks;
     const avgWeeklyHours = avgWeeklyMinutes / 60;
 
     // --- Contracted hours (from schedule for this doctor) ---
@@ -1332,7 +1475,7 @@ export const ReportsDashboard: React.FC = () => {
         }
       }
     });
-    const attendedHours = Array.from(weeklyMinutes.values()).reduce((acc, val) => acc + val.minutes, 0) / 60;
+    const attendedHours = totalBillableMinutes / 60;
     const contractedHours = contractedMinutes / 60;
     const utilizationPct = contractedHours > 0 ? Math.min((attendedHours / contractedHours) * 100, 100) : 0;
 
@@ -1354,12 +1497,13 @@ export const ReportsDashboard: React.FC = () => {
       totalConsultations,
       newConsultations,
       reConsultations,
+      abandonedCount,
       avgWeeklyMinutes,
       avgWeeklyHours,
       attendedHours,
       contractedHours,
       utilizationPct,
-      weeklyStats: Array.from(weeklyMinutes.entries()).map(([week, data]) => ({ week, ...data })).sort((a, b) => b.week.localeCompare(a.week)),
+      weeklyStats: Array.from(weeklyData.entries()).map(([week, data]) => ({ week, ...data })).sort((a, b) => b.week.localeCompare(a.week)),
       topMeds: sortedMeds.slice(0, 5),
       leastMeds: sortedMeds.slice(-5).reverse(),
       externalCount,
@@ -1372,7 +1516,7 @@ export const ReportsDashboard: React.FC = () => {
 
   const selectedDoctorWeekData = useMemo(() => {
     if (!selectedDoctorWeek) return null;
-    return doctorStats.weeklyStats.find(w => w.week === selectedDoctorWeek);
+    return doctorStats.weeklyStats.find(w => w.week === selectedDoctorWeek) || null;
   }, [doctorStats.weeklyStats, selectedDoctorWeek]);
 
   const selectedMedicineStats = useMemo(() => {
@@ -1705,27 +1849,30 @@ export const ReportsDashboard: React.FC = () => {
     sheet.getRow(7).values = ['Consultas nuevas', doctorStats.newConsultations, ''];
     sheet.getRow(8).values = ['Reconsultas', doctorStats.reConsultations, ''];
     sheet.getRow(9).values = ['Promedio semanal (horas)', doctorStats.avgWeeklyHours.toFixed(1), ''];
-    sheet.getRow(10).values = ['Total horas estimadas', (doctorStats.weeklyStats.reduce((acc, s) => acc + s.minutes, 0) / 60).toFixed(1), 'h'];
+    sheet.getRow(10).values = ['Total horas contabilizadas', (doctorStats.weeklyStats.reduce((acc, s) => acc + s.billableMinutes, 0) / 60).toFixed(1), 'h'];
 
     // Pestaña de DETALLE DE CITAS DIARIAS
     const apptSheet = workbook.addWorksheet('Detalle de Citas');
     apptSheet.columns = [
-      { width: 15 }, { width: 15 }, { width: 35 }, { width: 15 }, { width: 15 }
+      { width: 15 }, { width: 15 }, { width: 35 }, { width: 15 }, { width: 15 }, { width: 15 }, { width: 15 }
     ];
     apptSheet.getRow(1).values = [`CITAS ATENDIDAS POR ${selectedDoctor.name}`];
-    apptSheet.getRow(3).values = ['Semana', 'Fecha/Día', 'Paciente', 'Tipo', 'Duración'];
+    apptSheet.getRow(3).values = ['Semana', 'Fecha/Día', 'Paciente', 'Tipo', 'Real (min)', 'Estimado (min)', 'Contabilizado (min)'];
     applyHeaderStyle(apptSheet.getRow(3), 'FF2563EB');
 
     let aIdx = 4;
     doctorStats.weeklyStats.forEach(week => {
-      week.appointments.forEach(appt => {
-        const date = appointmentToDate(appt.date);
+      week.entries.forEach(entry => {
+        const cons = entry.consultation;
+        const consDate = new Date(cons.date);
         apptSheet.getRow(aIdx).values = [
           week.week,
-          date ? date.toLocaleDateString('es-GT', { weekday: 'short', day: '2-digit', month: 'short' }) : '—',
-          appt.patientName,
-          appt.consultationType,
-          `${getAppointmentDurationMinutes(appt)} min`
+          consDate.toLocaleDateString('es-GT', { weekday: 'short', day: '2-digit', month: 'short' }),
+          cons.patientName,
+          cons.consultationType,
+          entry.realMinutes !== null ? entry.realMinutes.toFixed(0) : '—',
+          entry.estimatedMinutes,
+          entry.billableMinutes.toFixed(0)
         ];
         aIdx++;
       });
@@ -1972,7 +2119,20 @@ export const ReportsDashboard: React.FC = () => {
   ] as const;
 
   return (
-    <div className="space-y-6 pb-12">
+    <div className="space-y-6 pb-12 relative">
+      <AnimatePresence>
+        {loading && (
+          <motion.div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-white/80 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15 }}
+          >
+            <MedicalSpinner message="Cargando datos..." size="lg" />
+          </motion.div>
+        )}
+      </AnimatePresence>
       <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 flex flex-col md:flex-row gap-4 md:items-center md:justify-between">
         <div>
           <h2 className="text-3xl font-bold text-slate-800 flex items-center gap-2">
@@ -3233,15 +3393,15 @@ export const ReportsDashboard: React.FC = () => {
             <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5">
               <p className="text-sm font-bold text-slate-400 uppercase tracking-widest">Total Consultas</p>
               <h3 className="text-3xl font-bold text-slate-800 mt-2">{formatNumber(doctorStats.totalConsultations)}</h3>
-              <p className="text-sm text-slate-400 mt-2">Nuevas: {doctorStats.newConsultations} | Re: {doctorStats.reConsultations}</p>
+              <p className="text-sm text-slate-400 mt-2">Nuevas: {doctorStats.newConsultations} | Re: {doctorStats.reConsultations}{doctorStats.abandonedCount > 0 ? ` | Sin cerrar: ${doctorStats.abandonedCount}` : ''}</p>
             </div>
             <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5">
               <p className="text-sm font-bold text-slate-400 uppercase tracking-widest">Promedio Semanal</p>
               <h3 className="text-3xl font-bold text-slate-800 mt-2">{doctorStats.avgWeeklyHours.toFixed(1)}h</h3>
-              <p className="text-sm text-slate-400 mt-2">Tiempo promedio por semana</p>
+              <p className="text-sm text-slate-400 mt-2">Horas contabilizadas promedio</p>
             </div>
             <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5">
-              <p className="text-sm font-bold text-slate-400 uppercase tracking-widest">Horas Trabajadas / Contratadas</p>
+              <p className="text-sm font-bold text-slate-400 uppercase tracking-widest">Horas Contabilizadas / Contratadas</p>
               <h3 className="text-3xl font-bold text-slate-800 mt-2">{doctorStats.attendedHours.toFixed(1)}h <span className="text-xl text-slate-400">/ {doctorStats.contractedHours.toFixed(1)}h</span></h3>
               <div className="mt-2">
                 <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
@@ -3261,6 +3421,16 @@ export const ReportsDashboard: React.FC = () => {
               <p className="text-sm text-slate-400 mt-2">En el periodo seleccionado</p>
             </div>
           </div>
+
+          {doctorStats.abandonedCount > 3 && (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-500 flex-shrink-0 mt-0.5" />
+              <div>
+                <p className="text-sm font-bold text-amber-800">Consultas cerradas automáticamente</p>
+                <p className="text-sm text-amber-600 mt-0.5">Este doctor tiene {doctorStats.abandonedCount} consultas que excedieron 24h sin finalizar. Estas no contabilizan como horas trabajadas.</p>
+              </div>
+            </div>
+          )}
 
           <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5">
             <p className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-3">Desglose de Recetas</p>
@@ -3332,7 +3502,7 @@ export const ReportsDashboard: React.FC = () => {
                     <tr>
                       <th className="p-4">Semana</th>
                       <th className="p-4">Citas</th>
-                      <th className="p-4">Horas</th>
+                      <th className="p-4">Contabilizadas</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -3345,8 +3515,8 @@ export const ReportsDashboard: React.FC = () => {
                         className={`text-slate-600 cursor-pointer hover:bg-slate-50 transition-colors ${selectedDoctorWeek === item.week ? 'bg-brand-50' : ''}`}
                       >
                         <td className="p-4 text-base font-semibold text-slate-800">{item.week}</td>
-                        <td className="p-4">{item.appointments.length}</td>
-                        <td className="p-4 font-mono">{(item.minutes / 60).toFixed(1)}h</td>
+                        <td className="p-4">{item.entries.length}</td>
+                        <td className="p-4 font-mono">{(item.billableMinutes / 60).toFixed(1)}h</td>
                       </tr>
                     ))}
                   </tbody>
@@ -3360,26 +3530,45 @@ export const ReportsDashboard: React.FC = () => {
                   <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
                     <div className="p-4 border-b bg-slate-50 flex items-center justify-between">
                       <span className="text-sm font-bold uppercase tracking-widest text-slate-500">Detalle de Semana {selectedDoctorWeek}</span>
-                      <span className="text-base font-bold text-brand-600">Total: {(selectedDoctorWeekData.minutes / 60).toFixed(1)} horas</span>
+                      <span className="text-base font-bold text-brand-600">Total: {selectedDoctorWeekData.billableMinutes.toFixed(0)} min contabilizados</span>
                     </div>
                     <div className="p-6">
                       <div className="space-y-3">
-                        {selectedDoctorWeekData.appointments.map((appt, idx) => {
-                          const date = appointmentToDate(appt.date);
+                        {selectedDoctorWeekData.entries.map((entry, idx) => {
+                          const cons = entry.consultation;
+                          const consDate = new Date(cons.date);
                           return (
-                            <div key={appt.id || idx} className="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-slate-100">
+                            <div key={cons.id || idx} className={`flex items-center justify-between p-3 rounded-xl border ${entry.isAbandoned ? 'bg-slate-50 border-slate-200' : entry.isOverTime ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-200'}`}>
                               <div className="flex items-center gap-3">
-                                <div className="w-8 h-8 rounded-full bg-white border border-slate-200 flex items-center justify-center text-sm font-bold text-slate-400">
-                                  {date ? date.toLocaleDateString('es-GT', { weekday: 'short' }) : '—'}
+                                <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold ${entry.isAbandoned ? 'bg-slate-200 text-slate-500' : entry.isOverTime ? 'bg-amber-200 text-amber-700' : 'bg-emerald-200 text-emerald-700'}`}>
+                                  {consDate.toLocaleDateString('es-GT', { weekday: 'short' })}
                                 </div>
                                 <div>
-                                  <p className="text-base font-bold text-slate-800">{appt.patientName}</p>
-                                  <p className="text-sm text-slate-400">{date ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'} • {appt.consultationType}</p>
+                                  <p className="text-base font-bold text-slate-800">{cons.patientName}</p>
+                                  <p className="text-sm text-slate-400">{consDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} • {cons.consultationType}</p>
                                 </div>
                               </div>
-                              <span className="text-sm font-bold text-slate-500 bg-white px-2 py-1 rounded-lg border border-slate-200">
-                                {getAppointmentDurationMinutes(appt)} min
-                              </span>
+                              <div className="text-right">
+                                {entry.isAbandoned ? (
+                                  <span className="text-sm font-bold text-slate-400 italic">Cerrada automáticamente</span>
+                                ) : entry.isAtypical ? (
+                                  <div>
+                                    <span className="text-sm font-bold text-amber-600">{entry.realMinutes?.toFixed(0)} min (atípico)</span>
+                                    <span className="text-xs text-slate-400 ml-1">/ {entry.estimatedMinutes} min estimado</span>
+                                  </div>
+                                ) : entry.isOverTime ? (
+                                  <div>
+                                    <span className="text-sm font-bold text-amber-600">{entry.realMinutes?.toFixed(0)} min real</span>
+                                    <span className="text-xs text-slate-400 ml-1">/ {entry.estimatedMinutes} min estimado</span>
+                                    <p className="text-xs text-amber-500">Contabilizado: {entry.billableMinutes.toFixed(0)} min</p>
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <span className="text-sm font-bold text-emerald-600">{entry.realMinutes?.toFixed(0)} min real</span>
+                                    <span className="text-xs text-slate-400 ml-1">/ {entry.estimatedMinutes} min estimado</span>
+                                  </div>
+                                )}
+                              </div>
                             </div>
                           );
                         })}
@@ -3406,6 +3595,16 @@ export const ReportsDashboard: React.FC = () => {
               <p className="text-base text-slate-500">¿Cuántas recetas se pueden surtir al 100% con el inventario actual?</p>
             </div>
             <div className="flex items-center gap-3">
+              <select
+                value={pharmacyPathologyFilter}
+                onChange={e => setPharmacyPathologyFilter(e.target.value)}
+                className="px-3 py-2 text-base font-bold rounded-xl bg-slate-100 text-slate-600 border border-slate-200 outline-none"
+              >
+                <option value="all">Todas las patologías</option>
+                {availablePathologies.map(p => (
+                  <option key={p.name} value={p.name}>{p.name} ({p.count})</option>
+                ))}
+              </select>
               {/* Excel de ventas deshabilitado temporalmente — descomentar cuando se requiera */}
               {/* <label className="px-4 py-2 text-base font-bold rounded-xl bg-emerald-600 text-white flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" /> {uploadingPharmacy ? 'Subiendo...' : 'Subir Excel'}
@@ -4211,7 +4410,7 @@ export const ReportsDashboard: React.FC = () => {
         {selectedMoleculeForModal && (
           <motion.div
             className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm"
-            onClick={() => setSelectedMoleculeForModal(null)}
+            onClick={() => { setSelectedMoleculeForModal(null); setMoleculeModalTab('internal'); }}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -4235,7 +4434,7 @@ export const ReportsDashboard: React.FC = () => {
                     {selectedMoleculeBrands.total} recetas en total
                   </p>
                 </div>
-                <button onClick={() => setSelectedMoleculeForModal(null)} className="p-2 bg-slate-200 text-slate-500 rounded-full hover:bg-slate-300 transition-colors">
+                <button onClick={() => { setSelectedMoleculeForModal(null); setMoleculeModalTab('internal'); }} className="p-2 bg-slate-200 text-slate-500 rounded-full hover:bg-slate-300 transition-colors">
                   <X className="w-5 h-5" />
                 </button>
               </div>
@@ -4261,6 +4460,16 @@ export const ReportsDashboard: React.FC = () => {
                   }`}
                 >
                   Externos ({selectedMoleculeBrands.external.length})
+                </button>
+                <button
+                  onClick={() => setMoleculeModalTab('doctors')}
+                  className={`flex-1 px-4 py-3 text-sm font-bold uppercase tracking-widest transition-all border-b-2 ${
+                    moleculeModalTab === 'doctors'
+                      ? 'border-indigo-500 text-indigo-700 bg-indigo-50/50'
+                      : 'border-transparent text-slate-400 hover:text-slate-600'
+                  }`}
+                >
+                  Doctores ({selectedMoleculeDoctors.length})
                 </button>
               </div>
 
@@ -4308,7 +4517,7 @@ export const ReportsDashboard: React.FC = () => {
                         </table>
                       )}
                     </motion.div>
-                  ) : (
+                  ) : moleculeModalTab === 'external' ? (
                     <motion.div
                       key="external"
                       initial={{ opacity: 0, x: -10 }}
@@ -4350,12 +4559,50 @@ export const ReportsDashboard: React.FC = () => {
                         </table>
                       )}
                     </motion.div>
+                  ) : (
+                    <motion.div
+                      key="doctors"
+                      initial={{ opacity: 0, x: -10 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={{ opacity: 0, x: 10 }}
+                      transition={{ duration: 0.15 }}
+                    >
+                      {selectedMoleculeDoctors.length === 0 ? (
+                        <div className="p-8 text-center text-slate-400">
+                          <p className="text-base">Ningún doctor ha recetado esta molécula en el periodo seleccionado.</p>
+                        </div>
+                      ) : (
+                        <table className="w-full text-left text-base">
+                          <thead className="bg-white sticky top-0 border-b border-slate-200">
+                            <tr>
+                              <th className="p-4 text-sm text-slate-500 uppercase font-bold tracking-widest">Doctor</th>
+                              <th className="p-4 text-sm text-slate-500 uppercase font-bold tracking-widest">Especialidad</th>
+                              <th className="p-4 text-sm text-slate-500 uppercase font-bold tracking-widest text-right">Recetas</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 bg-white">
+                            {selectedMoleculeDoctors.map(doc => (
+                              <tr key={doc.doctorId} className="hover:bg-slate-50 transition-colors">
+                                <td className="p-4">
+                                  <div className="flex items-center gap-2">
+                                    <Stethoscope className="w-4 h-4 text-indigo-500" />
+                                    <span className="text-slate-800 font-bold">{doc.doctorName}</span>
+                                  </div>
+                                </td>
+                                <td className="p-4 text-slate-500">{doc.specialty || '—'}</td>
+                                <td className="p-4 text-slate-600 font-bold text-right text-indigo-600 bg-indigo-50/50">{doc.count}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </motion.div>
                   )}
                 </AnimatePresence>
               </div>
 
               <div className="p-4 border-t border-slate-100 bg-slate-50 flex justify-end">
-                <button onClick={() => setSelectedMoleculeForModal(null)} className="px-5 py-2.5 rounded-xl text-base font-bold bg-slate-900 text-white hover:bg-slate-800 transition-colors">
+                <button onClick={() => { setSelectedMoleculeForModal(null); setMoleculeModalTab('internal'); }} className="px-5 py-2.5 rounded-xl text-base font-bold bg-slate-900 text-white hover:bg-slate-800 transition-colors">
                   Cerrar
                 </button>
               </div>

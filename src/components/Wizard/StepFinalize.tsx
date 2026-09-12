@@ -2,10 +2,10 @@
 import * as React from 'react';
 import { useEffect, useState } from 'react';
 import { useFormContext } from 'react-hook-form';
-import { CheckCircle, Key, UserPlus, AlertCircle, FileText, Save, Loader2, FileKey, XCircle, Trash2, Lock, Eye, EyeOff, Stethoscope, Share2 } from 'lucide-react';
+import { CheckCircle, Key, UserPlus, AlertCircle, FileText, Save, Loader2, FileKey, XCircle, Trash2, Lock, Eye, EyeOff, Stethoscope, Share2, Pencil, Check } from 'lucide-react';
 import { toast } from 'sonner';
 import { getSpecialties } from '../../services/inventoryService.ts';
-import { Specialty, SpecialtyReferral, UserProfile } from '../../../types.ts';
+import { Specialty, SpecialtyReferral, UserProfile } from '../../types.ts';
 import { motion, AnimatePresence } from 'framer-motion';
 // @ts-ignore
 import forge from 'node-forge';
@@ -38,10 +38,11 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
 
     const [specialties, setSpecialties] = useState<Specialty[]>([]);
     const [selectedSpecialty, setSelectedSpecialty] = useState<string>('');
+    const [editingReferralId, setEditingReferralId] = useState<string | null>(null);
     const [confirmedKeys, setConfirmedKeys] = useState<Set<string>>(new Set());
     const isFilled = (value?: string) => typeof value === 'string' && value.trim().length > 0;
-    const areResonanceOrdersComplete = resonanceOrders.length === 0 || resonanceOrders.every((order: any) => true);
-    const areEegOrdersComplete = eegOrders.length === 0 || eegOrders.every((order: any) => true);
+    const areResonanceOrdersComplete = resonanceOrders.length === 0 || resonanceOrders.every((order: any) => !!order.examName?.trim());
+    const areEegOrdersComplete = eegOrders.length === 0 || eegOrders.every((order: any) => !!order.examName?.trim());
     const hasIncompleteOrders = (resonanceOrders.length > 0 && !areResonanceOrdersComplete) || (eegOrders.length > 0 && !areEegOrdersComplete);
     const isFollowUpMissing = !isFilled(followUpRequestText);
 
@@ -187,45 +188,83 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
                         <option value="">-- Seleccionar Especialidad --</option>
                         {specialties.filter(s => !specialtyReferrals.some(r => r.specialty === s.name)).map(s => <option key={s.id} value={s.name}>{s.name}</option>)}
                     </select>
-                    <button type="button" onClick={() => { if (selectedSpecialty) { setValue('specialtyReferrals', [...specialtyReferrals, { id: `ref-${Date.now()}`, specialty: selectedSpecialty, note: '' }]); setSelectedSpecialty(''); } }} className="bg-brand-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-brand-700 w-full sm:w-auto">Agregar</button>
+                    <button type="button" onClick={() => { if (selectedSpecialty) { const newId = `ref-${Date.now()}`; setValue('specialtyReferrals', [...specialtyReferrals, { id: newId, specialty: selectedSpecialty, note: '' }]); setSelectedSpecialty(''); setEditingReferralId(newId); } }} className="bg-brand-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-brand-700 w-full sm:w-auto">Agregar</button>
                 </div>
-                <div className="space-y-3">
-                    {specialtyReferrals.map(r => (
-                        <div key={r.id} className="flex items-start gap-3 p-3 bg-pink-50 border-l-4 border-pink-500 rounded-r-lg shadow-sm">
-                            <Stethoscope className="w-5 h-5 text-pink-600 flex-shrink-0 mt-0.5" />
-                            <div className="flex-1 min-w-0">
-                                <div className="flex justify-between items-start gap-2">
-                                    <span className="font-bold text-pink-800 text-base">{r.specialty}</span>
-                                    <button type="button" onClick={() => setValue('specialtyReferrals', specialtyReferrals.filter(ref => ref.id !== r.id))} className="text-red-400 hover:text-red-600 shrink-0"><Trash2 className="w-4 h-4" /></button>
-                                </div>
-                                <textarea
-                                    placeholder={`Motivo de la referencia o nota para ${r.specialty}...`}
-                                    className="w-full text-sm mt-2 bg-white/60 border border-pink-200 rounded-lg p-2 focus:ring-2 focus:ring-pink-300 focus:border-pink-400 placeholder:text-pink-400 text-slate-700 resize-none"
-                                    rows={2}
-                                    value={r.note || ''}
-                                    onChange={(e) => updateReferralNote(r.id, e.target.value)}
-                                />
-                            </div>
-                        </div>
-                    ))}
-                </div>
+                {specialtyReferrals.length > 0 && (
+                    <div className="border border-slate-200 rounded-lg overflow-hidden">
+                        <table className="w-full text-sm">
+                            <thead>
+                                <tr className="bg-slate-50 border-b border-slate-200">
+                                    <th className="px-4 py-2.5 text-left text-xs font-bold text-slate-500 uppercase tracking-wider w-10">#</th>
+                                    <th className="px-4 py-2.5 text-left text-xs font-bold text-slate-500 uppercase tracking-wider">Especialidad</th>
+                                    <th className="px-4 py-2.5 text-left text-xs font-bold text-slate-500 uppercase tracking-wider w-20">Nota</th>
+                                    <th className="px-4 py-2.5 text-right text-xs font-bold text-slate-500 uppercase tracking-wider w-24">Acciones</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                                {specialtyReferrals.map((r, idx) => (
+                                    <React.Fragment key={r.id}>
+                                        <tr className="hover:bg-slate-50/50 transition-colors">
+                                            <td className="px-4 py-3 text-slate-400 font-mono text-xs">{idx + 1}</td>
+                                            <td className="px-4 py-3 font-medium text-slate-800 flex items-center gap-2">
+                                                <Stethoscope className="w-4 h-4 text-pink-500" />
+                                                {r.specialty}
+                                            </td>
+                                            <td className="px-4 py-3">
+                                                {r.note ? (
+                                                    <span className="text-xs text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full truncate max-w-[120px] inline-block">{r.note.length > 20 ? r.note.slice(0, 20) + '...' : r.note}</span>
+                                                ) : (
+                                                    <span className="text-xs text-slate-300 italic">Sin nota</span>
+                                                )}
+                                            </td>
+                                            <td className="px-4 py-3 text-right">
+                                                <div className="flex items-center justify-end gap-1">
+                                                    <button type="button" onClick={() => setEditingReferralId(editingReferralId === r.id ? null : r.id)} className={`p-1.5 rounded-lg transition-colors ${editingReferralId === r.id ? 'bg-brand-100 text-brand-700' : 'text-slate-400 hover:text-brand-600 hover:bg-brand-50'}`} title={editingReferralId === r.id ? 'Cerrar nota' : 'Editar nota'}>
+                                                        {editingReferralId === r.id ? <Check className="w-4 h-4" /> : <Pencil className="w-4 h-4" />}
+                                                    </button>
+                                                    <button type="button" onClick={() => { setValue('specialtyReferrals', specialtyReferrals.filter(ref => ref.id !== r.id)); if (editingReferralId === r.id) setEditingReferralId(null); }} className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors" title="Eliminar">
+                                                        <Trash2 className="w-4 h-4" />
+                                                    </button>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                        {editingReferralId === r.id && (
+                                            <tr>
+                                                <td colSpan={4} className="px-4 py-3 bg-pink-50/50 border-t border-pink-100">
+                                                    <textarea
+                                                        placeholder={`Motivo de la referencia o nota para ${r.specialty}...`}
+                                                        className="w-full text-sm bg-white border border-pink-200 rounded-lg p-3 focus:ring-2 focus:ring-pink-300 focus:border-pink-400 placeholder:text-pink-300 text-slate-700 resize-none"
+                                                        rows={2}
+                                                        value={r.note || ''}
+                                                        onChange={(e) => updateReferralNote(r.id, e.target.value)}
+                                                        autoFocus
+                                                    />
+                                                </td>
+                                            </tr>
+                                        )}
+                                    </React.Fragment>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
             </div>
 
-            <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+            <div className="bg-white rounded-xl border border-blue-200 p-6 shadow-sm">
                 <div className="flex items-center justify-between mb-4">
                     <div className="flex items-center gap-2 text-slate-800 font-bold">
-                        <FileText className="w-5 h-5 text-brand-600" />
+                        <FileText className="w-5 h-5 text-blue-500" />
                         <h4>Anotaciones para Enfermería</h4>
                     </div>
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-yellow-100 text-yellow-800 border border-yellow-200 uppercase tracking-wider">
-                        <Eye className="w-3 h-3" /> Visible para el paciente
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800 border border-blue-200 uppercase tracking-wider">
+                        <Lock className="w-3 h-3" /> Interno (no se muestra al paciente)
                     </span>
                 </div>
                 <textarea
                     {...register('followUpText')}
                     rows={3}
                     placeholder="Instrucciones post-consulta..."
-                    className="w-full text-sm bg-yellow-50/50 border border-yellow-200 rounded-lg p-3 focus:ring-2 focus:ring-yellow-400 focus:border-transparent placeholder:text-slate-400 text-slate-700 resize-none"
+                    className="w-full text-sm bg-blue-50/50 border border-blue-200 rounded-lg p-3 focus:ring-2 focus:ring-blue-400 focus:border-transparent placeholder:text-blue-300 text-blue-900 resize-none"
                 />
             </div>
 

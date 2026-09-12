@@ -189,6 +189,46 @@ export async function categorizeDiagnosis(
 }
 
 /**
+ * Versión síncrona de categorizeDiagnosis.
+ * Usa cache en memoria + keyword matching + catálogo de patologías.
+ * NO consulta Firestore ni Gemini — ideal para filtrado en tiempo real.
+ */
+export function categorizeDiagnosisSync(
+  diagnosis: string | undefined,
+  pathologiesList: Pathology[] = []
+): CategorizationResult {
+  if (!diagnosis || !diagnosis.trim()) {
+    return { kind: 'predefined', category: 'Otro' };
+  }
+  const normalized = normalizeText(diagnosis);
+  if (!normalized) {
+    return { kind: 'predefined', category: 'Otro' };
+  }
+
+  // Cache en memoria (ya hidratado por loadAllCache al montar)
+  if (memoryCache.has(normalized)) {
+    return memoryCache.get(normalized)!;
+  }
+
+  // Keyword matching
+  for (const [category, keywords] of Object.entries(KEYWORD_MAP)) {
+    if (keywords.some(kw => normalized.includes(kw))) {
+      return { kind: 'predefined', category };
+    }
+  }
+
+  // Catálogo de patologías
+  for (const p of pathologiesList) {
+    const pNorm = normalizeText(p.name);
+    if (pNorm && (normalized.includes(pNorm) || normalized.split(' ')[0] === pNorm.split(' ')[0])) {
+      return { kind: 'predefined', category: p.name };
+    }
+  }
+
+  return { kind: 'predefined', category: 'Otro' };
+}
+
+/**
  * Carga todo el cache de Firestore a la memoria (batch hydration).
  * Llamar al montar el dashboard.
  */

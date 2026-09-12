@@ -6,7 +6,7 @@ import { motion } from 'framer-motion';
 import { toast } from 'sonner';
 import { checkPatientDuplicates, createPatient } from '../../services/patientService.ts';
 import { logAuditAction } from '../../services/auditService.ts';
-import { Patient, PatientFile, UserProfile } from '../../../types.ts';
+import { Patient, PatientFile, UserProfile } from '../../types.ts';
 import { COUNTRIES, GT_DEPARTMENTS, GT_ZONES, MUNICIPALITIES_WITH_ZONES, getMunicipalitiesForDepartment } from '../../data/geography.ts';
 import { db, storage } from '../../firebase/config.ts';
 import { doc, updateDoc } from 'firebase/firestore';
