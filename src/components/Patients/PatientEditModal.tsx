@@ -9,6 +9,7 @@ import { doc, updateDoc } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { logAuditAction } from '../../services/auditService';
 import { checkPatientDuplicates } from '../../services/patientService';
+import { userService } from '../../services/userService';
 
 interface PatientEditModalProps {
   isOpen: boolean;
@@ -32,6 +33,7 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
   const [formValues, setFormValues] = useState<Patient>(patient);
   const [isSaving, setIsSaving] = useState(false);
   const [isNoResponsible, setIsNoResponsible] = useState(false);
+  const [asistentes, setAsistentes] = useState<UserProfile[]>([]);
   const [patientFiles, setPatientFiles] = useState<File[]>([]);
   const [existingFiles, setExistingFiles] = useState<PatientFile[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -60,6 +62,23 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
     setIsCameraOpen(false);
     setPhotoMimeType('image/jpeg');
   }, [patient, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const loadAsistentes = async () => {
+      try {
+        const users = await userService.getAllUsers();
+        if (!cancelled) {
+          setAsistentes(users.filter(u => u.role === 'asistente' && u.isActive !== false));
+        }
+      } catch (e) {
+        console.error('Error loading asistentes:', e);
+      }
+    };
+    loadAsistentes();
+    return () => { cancelled = true; };
+  }, [isOpen]);
 
   const stopCamera = () => {
     if (streamRef.current) {
@@ -145,6 +164,7 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
       const finalPayload: any = { ...formValues };
       delete finalPayload.consultationType;
       delete finalPayload.modality;
+      if (!finalPayload.assignedAsistenteId) delete finalPayload.assignedAsistenteId;
       if (photoRemoved && !capturedPhoto) {
         finalPayload.photoUrl = null;
       }
@@ -292,6 +312,10 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
             <div className="md:col-span-2">
               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Nombre del Paciente</label>
               <input required className="w-full p-4 bg-white border border-slate-200 rounded-2xl text-lg font-bold" value={formValues.fullName || ''} onChange={e => setFormValues({ ...formValues, fullName: e.target.value })} />
+            </div>
+            <div className="md:col-span-2">
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Nombre habitual <span className="text-slate-400 font-semibold normal-case">(opcional)</span></label>
+              <input className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={formValues.preferredName || ''} onChange={e => setFormValues({ ...formValues, preferredName: e.target.value })} placeholder="Cómo le gusta que le llamen" />
             </div>
             <div className="md:col-span-2">
               <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Foto del Paciente</div>
@@ -491,6 +515,11 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
                 </select>
               </div>
             )}
+            <div className="md:col-span-2">
+              <label className="text-sm font-semibold text-slate-700 mb-2 block">Medicamentos actuales (referidos por el paciente)</label>
+              <textarea className="w-full p-4 bg-white border border-slate-200 rounded-2xl text-slate-900 disabled:bg-slate-100" rows={3} value={formValues.currentMedications || ''} onChange={e => setFormValues({ ...formValues, currentMedications: e.target.value })} disabled={Array.isArray(formValues.reportedMedications)} placeholder="Escribe los medicamentos como los menciona el paciente; incluye dosis y frecuencia si las conoce." />
+              <p className="mt-1 text-xs text-slate-500">{Array.isArray(formValues.reportedMedications) ? 'La lista actual se gestiona por separado en el módulo de medicamentos del residente.' : 'El doctor debe confirmar esta información durante la consulta.'}</p>
+            </div>
             <div>
               <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Canal de referencia (¿De dónde nos conoció?)</label>
               <select className="w-full p-4 bg-white border border-slate-200 rounded-2xl outline-none focus:ring-2 focus:ring-brand-500 text-slate-900" value={formValues.referralChannel || ''} onChange={e => setFormValues({ ...formValues, referralChannel: e.target.value })}>
@@ -504,6 +533,13 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
                 <option value="TELEVISIÓN">TELEVISIÓN</option>
                 <option value="MEDIOS IMPRESOS">MEDIOS IMPRESOS</option>
                 <option value="REFERENCIA DE HOSPITAL NACIONAL">REFERENCIA DE HOSPITAL NACIONAL</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Asistente de Acompañamiento (opcional)</label>
+              <select className="w-full p-4 bg-white border border-slate-200 rounded-2xl outline-none focus:ring-2 focus:ring-brand-500 text-slate-900" value={formValues.assignedAsistenteId || ''} onChange={e => setFormValues({ ...formValues, assignedAsistenteId: e.target.value || undefined })}>
+                <option value="">-- Sin asignar --</option>
+                {asistentes.map(a => <option key={a.uid} value={a.uid}>{a.name}</option>)}
               </select>
             </div>
 

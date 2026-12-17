@@ -8,7 +8,7 @@ const createNotification = async (
     title: string, 
     message: string, 
     type: 'info' | 'success' | 'alert', 
-    targetRole?: 'nurse' | 'admin' | 'doctor' | 'licenciado' | 'receptionist', 
+    targetRole?: 'nurse' | 'admin' | 'doctor' | 'licenciado' | 'receptionist' | 'asistente',
     targetUserId?: string
 ) => {
     try {
@@ -235,5 +235,20 @@ export const notifyConsultationDelivered = async (
         `El ciclo de atención ha concluido. ${msg}`,
         'success',
         'admin'
+    );
+};
+
+// 5. CUANDO EL DOCTOR FINALIZA CONSULTA — NOTIFICAR A LA ASISTENTE ASIGNADA
+export const notifyAsistenteConsultationFinished = async (
+    consultation: Consultation,
+    doctorName: string,
+    asistenteId: string
+) => {
+    await createNotification(
+        "Consulta finalizada — Atender paciente",
+        `El paciente ${consultation.patientName} terminó su cita con Dr. ${doctorName}. Es hora de atenderlo.`,
+        'alert',
+        undefined,
+        asistenteId
     );
 };

@@ -173,6 +173,7 @@ export const DataQualityReport: React.FC<DataQualityReportProps> = ({ isOpen, on
             const mediumCount = qualityAlerts.filter(a => a.severity === 'medium').length;
 
             const payload = {
+                type: 'daily_quality_report',
                 dateKey: todayStr,
                 reviewerEmail: currentUser.email || '',
                 reviewerName: currentUser.name || '',

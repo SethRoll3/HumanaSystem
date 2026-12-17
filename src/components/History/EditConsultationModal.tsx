@@ -202,13 +202,14 @@ export const EditConsultationModal: React.FC<EditConsultationModalProps> = ({
                                 <StepDiagnosis 
                                     patient={patient} 
                                     currentUser={currentUser} 
+                                    currentConsultationId={consultation.id}
                                 />
                             </div>
                             <div className={activeTab === 'exams' ? 'block' : 'hidden'}>
                                 <StepExams userSpecialties={currentUser.specialties || (currentUser.specialty ? [currentUser.specialty] : [])} />
                             </div>
                             <div className={activeTab === 'prescription' ? 'block' : 'hidden'}>
-                                <StepPrescription currentUser={currentUser} />
+                                <StepPrescription currentUser={currentUser} patientId={patient.id} currentConsultationId={consultation.id} referenceDate={consultation.date} consultationType={consultation.consultationType} />
                             </div>
                             <div className={activeTab === 'finalize' ? 'block' : 'hidden'}>
                                 <div className="space-y-8">

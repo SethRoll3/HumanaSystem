@@ -5,6 +5,8 @@ export const patientSchema = z.object({
   fullName: z.string()
     .min(3, "El nombre es muy corto")
     .regex(/^[a-zA-ZáéíóúÁÉÍÓÚñÑ\s]+$/, "Solo se permiten letras y espacios"),
+
+  preferredName: z.string().max(80, "El nombre habitual es demasiado largo").optional().or(z.literal('')),
   
   // Validación de CUI (DPI)
   dpi: z.string()

@@ -9,7 +9,9 @@
     "preview": "vite preview",
     "test": "vitest",
     "test:run": "vitest run",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "deploy:staging": "vite build && firebase deploy --only hosting:staging",
+    "deploy:production": "vite build && firebase deploy --only hosting:production"
   },
   "dependencies": {
     "@emailjs/browser": "^4.3.3",

@@ -60,6 +60,7 @@ export const QuickPatientModal: React.FC<QuickPatientModalProps> = ({ onClose, c
     // Estado inicial limpio
     const [form, setForm] = useState<any>({ 
         fullName: '', 
+        preferredName: '',
         dpi: '',
         billingCode: '', 
         phone: '', 
@@ -291,6 +292,15 @@ export const QuickPatientModal: React.FC<QuickPatientModalProps> = ({ onClose, c
                                 value={form.fullName} 
                                 onChange={e => setForm({...form, fullName: e.target.value})} 
                                 placeholder="Ej: Juan PÃ©rez"
+                            />
+                        </div>
+                        <div className="md:col-span-2">
+                            <label className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-2 block">Nombre habitual <span className="text-slate-400 font-semibold normal-case">(opcional)</span></label>
+                            <input
+                                className="w-full p-4 bg-white border border-slate-200 rounded-2xl outline-none focus:ring-2 focus:ring-brand-500 transition-all text-slate-900 text-base md:text-sm"
+                                value={form.preferredName || ''}
+                                onChange={e => setForm({...form, preferredName: e.target.value})}
+                                placeholder="Cómo le gusta que le llamen"
                             />
                         </div>
                         <div className="md:col-span-2">
@@ -595,6 +605,11 @@ export const QuickPatientModal: React.FC<QuickPatientModalProps> = ({ onClose, c
                                 <option value="Medico Privado">Médico Privado</option>
                                 <option value="Hospital Nacional">Hospital Nacional</option>
                             </select>
+                        </div>
+                        <div className="md:col-span-2">
+                            <label className="text-sm font-semibold text-slate-700 mb-2 block">Medicamentos actuales (referidos por el paciente)</label>
+                            <textarea className="w-full p-4 bg-white border border-slate-200 rounded-2xl text-slate-900 text-base md:text-sm" rows={3} value={form.currentMedications || ''} onChange={e => setForm({ ...form, currentMedications: e.target.value })} placeholder="Escribe los medicamentos como los menciona el paciente; incluye dosis y frecuencia si las conoce." />
+                            <p className="mt-1 text-xs text-slate-500">El doctor debe confirmar esta información durante la consulta.</p>
                         </div>
 
                         {form.previousTreatment === 'IGSS' && (

@@ -1,21 +1,34 @@
 import * as React from 'react';
-import { useMemo, useState, useEffect } from 'react';
+import { useCallback, useMemo, useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
-import { Calendar, RefreshCw, Download, UploadCloud, BarChart3, Users, Pill, Stethoscope, FileSpreadsheet, ClipboardList, ShieldCheck, Activity, Clock, ChevronDown, ChevronRight, AlertTriangle, AlertCircle, CheckCircle2, Filter, Link2, Unlink, Wand2, Trash2, Check, X, Building2, Loader2, FlaskConical } from 'lucide-react';
+import { Calendar, RefreshCw, Download, UploadCloud, BarChart3, Users, Pill, Stethoscope, FileSpreadsheet, ClipboardList, ShieldCheck, Activity, Clock, ChevronDown, ChevronLeft, ChevronRight, AlertTriangle, AlertCircle, CheckCircle2, Filter, Link2, Unlink, Wand2, Trash2, Check, X, Building2, Loader2, FlaskConical } from 'lucide-react';
 import { MedicalSpinner } from '../ui/MedicalSpinner';
 import { reportsService, MedicineCatalogItem } from '../../services/reportsService';
+import { appointmentService } from '../../services/appointmentService';
 import { pharmacySalesService, PharmacySalesReportMeta, PharmacySaleRow } from '../../services/pharmacySalesService';
+import { auth } from '../../firebase/config';
 import { getAllMedicines, getPathologies, findMoleculeOverlapsFromPrescriptions, MoleculeOverlapReport } from '../../services/inventoryService';
 import { performPharmacyMatch, PharmacyMatchResult } from '../../services/pharmacyMatchService';
 import { medicineNormalizationService, MedNormalizationRule, DuplicateCluster, detectDuplicateClusters, buildNormalizationMap, normalizeWithMap, buildActiveIngredientMap } from '../../services/medicineNormalizationService';
-import { Appointment, Consultation, Patient, PrescriptionItem, UserProfile, DoctorDaySchedule, Medicine, Pathology } from '../../types';
+import { Appointment, Consultation, Patient, PrescriptionItem, UserProfile, DoctorDaySchedule, Medicine, Pathology, AnnualBusinessGoals } from '../../types';
 import { gtDateToMs, msToGtDateStr } from '../../utils/gtTimezone';
 import { calculatePharmacyFillRate, calculateWeeklyFillRate } from '../../utils/pharmacyFillRate';
-import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ComposedChart, Bar, BarChart, Line, Cell } from 'recharts';
-import { categorizeDiagnosis, categorizeDiagnosisSync, loadAllCache, getRecentSubtypes, CategorizationResult } from '../../utils/diagnosisCategorization';
+import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ComposedChart, Bar, BarChart, Line, Cell, LabelList } from 'recharts';
+import { categorizeDiagnosis, loadAllCache, getRecentSubtypes, CategorizationResult } from '../../utils/diagnosisCategorization';
 import { CleanExternalMedicines } from './CleanExternalMedicines';
+import { ConsultationGoalsComparison } from './ConsultationGoalsComparison';
 import { generateMegaExcel, MegaExportData } from '../../utils/reportExportService';
+import { calculatePharmacySalesSummary } from '../../utils/pharmacySalesMetrics';
+import { consultationGoalsService } from '../../services/consultationGoalsService';
+import { getAllUsers } from '../../services/userService';
+import { AnnualConsultationGoals } from '../../types';
+import { countClosedTargetConsultations, getClosedConsultations, summarizeClosedConsultations } from '../../utils/consultationSummary';
+import { summarizeSpecialtyReports } from '../../utils/reportSpecialtyMetrics';
+import { consultationHasDiagnosticExams } from '../../utils/diagnosticExams';
+import { getSpecialExamOrderRows, SpecialExamOrderRow } from '../../utils/specialExamOrderReport';
+import { goalTone, rateTone, reportToneClasses, REPORT_TONE_STYLES } from '../../utils/reportIndicatorTone';
+import { SpecialExamOrdersSummary } from './SpecialExamOrdersSummary';
 // @ts-ignore
 import ExcelJS from 'exceljs';
 
@@ -36,6 +49,48 @@ const formatDate = (date: number | Date | undefined) => {
 };
 
 const formatNumber = (value: number) => value.toLocaleString('es-GT');
+
+// --- ESPECIALIDADES OBJETIVO (Los 4 Grandes) ---
+const APPOINTMENT_STATUS_LABELS: Record<string, string> = {
+  scheduled: 'Agendada',
+  confirmed_phone: 'Confirmada',
+  checked_in: 'En sala / pendiente de pago',
+  paid_checked_in: 'Pagada / En sala',
+  resident_intake: 'Lista para consulta',
+  in_progress: 'En consulta',
+  completed: 'Finalizada',
+  cancelled: 'Cancelada',
+  no_show: 'No se presentó',
+};
+
+const APPOINTMENT_AUDIT_PAGE_SIZE = 10;
+
+const CONSULTATION_STATUS_LABELS: Record<string, string> = {
+  waiting: 'En espera',
+  in_progress: 'En consulta',
+  finished: 'Finalizada',
+  delivered: 'Entregada',
+  abandoned: 'Abandonada',
+};
+
+const TARGET_SPECIALTY_KEYWORDS = ['epilepsia', 'parkinson', 'dolor', 'tumor'];
+const normalizeSpecialty = (specialty?: string) => (specialty || '')
+  .normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .toLowerCase()
+  .trim();
+const isTargetSpecialty = (specialty?: string) => {
+  if (!specialty) return false;
+  const s = normalizeSpecialty(specialty);
+  return TARGET_SPECIALTY_KEYWORDS.some(k => s.includes(k));
+};
+const isGeneralNeurology = (specialty?: string) =>
+  normalizeSpecialty(specialty).includes('neurolog') && !isTargetSpecialty(specialty);
+
+const getRateClasses = (rate: number | null, goodAt = 95, warningAt = 90) =>
+  reportToneClasses(rateTone(rate, goodAt, warningAt));
+const getGoalProgressClasses = (actual: number, goal: number | null | undefined) =>
+  reportToneClasses(goalTone(actual, goal)).bg;
 
 const normalizeText = (value: string) =>
   value
@@ -105,17 +160,36 @@ const getAppointmentDurationMinutes = (appt: Appointment) => {
   return appt.consultationType === 'Nueva' ? 60 : 30;
 };
 
-const getRealDurationMinutes = (cons: any): number | null => {
+const getRealDurationMinutes = (cons: any, appt?: any): number | null => {
+  // Fuente principal: checkedInAt/checkedOutAt (marca recepción)
+  if (appt?.checkedInAt && appt?.checkedOutAt) {
+    const diff = (appt.checkedOutAt - appt.checkedInAt) / 60000;
+    return diff > 0 ? diff : 0;
+  }
+  // Fallback: Consultation.date → finishedAt
   if (!cons.finishedAt || !cons.date) return null;
   const diff = (cons.finishedAt - cons.date) / 60000;
   return diff > 0 ? diff : 0;
 };
 
+// Tiempo NORMAL: dentro de la duración estimada
+const getNormalMinutes = (elapsedMin: number, estimatedMin: number): number => {
+  return Math.min(elapsedMin, estimatedMin);
+};
+
+// Tiempo EXTRA: excedió la duración estimada
+const getExtraMinutes = (elapsedMin: number, estimatedMin: number): number => {
+  return Math.max(0, elapsedMin - estimatedMin);
+};
+
 const getBillableMinutes = (cons: any, appt: Appointment | undefined): number => {
   if (cons.status === 'abandoned') return 0;
-  const real = getRealDurationMinutes(cons);
+  if ((appt as any)?.timeCounted === false) return 0;
+  const real = getRealDurationMinutes(cons, appt);
   if (real === null) return 0;
   const estimated = appt ? getAppointmentDurationMinutes(appt) : (cons.consultationType === 'Nueva' ? 60 : 30);
+  // El tiempo extra solo suma si el administrador lo incluyó explícitamente.
+  if ((appt as any)?.extraTimeCounted === true) return real;
   return Math.min(real, estimated);
 };
 
@@ -165,13 +239,16 @@ export const ReportsDashboard: React.FC = () => {
   const [startDate, setStartDate] = useState(getGuatemalaToday());
   const [endDate, setEndDate] = useState(getGuatemalaToday());
   const [loading, setLoading] = useState(false);
-  const [patients, setPatients] = useState<Patient[]>([]);
-  const [appointments, setAppointments] = useState<Appointment[]>([]);
-  const [consultations, setConsultations] = useState<Consultation[]>([]);
-  const [extraPatients, setExtraPatients] = useState<Patient[]>([]);
+  const [allPatients, setAllPatients] = useState<Patient[]>([]);
+  const [allAppointments, setAllAppointments] = useState<Appointment[]>([]);
+  const [allConsultations, setAllConsultations] = useState<Consultation[]>([]);
+  const [reportDataError, setReportDataError] = useState(false);
+  const refreshRequestId = useRef(0);
+  const [allExtraPatients, setAllExtraPatients] = useState<Patient[]>([]);
   const [inventoryMeds, setInventoryMeds] = useState<MedicineCatalogItem[]>([]);
   const [externalMeds, setExternalMeds] = useState<MedicineCatalogItem[]>([]);
   const [inventoryWithStock, setInventoryWithStock] = useState<Medicine[]>([]);
+  const [inventoryLoadStatus, setInventoryLoadStatus] = useState<'loading' | 'loaded' | 'error'>('loading');
   const [allCatalogMeds, setAllCatalogMeds] = useState<Medicine[]>([]);
   const [moleculeOverlap, setMoleculeOverlap] = useState<MoleculeOverlapReport>({ overlaps: [], totalExternalMedsWithInternalMolecule: 0, uniqueMoleculesCount: 0, totalInternalMeds: 0, totalExternalMeds: 0 });
   const [pathologies, setPathologies] = useState<Pathology[]>([]);
@@ -182,15 +259,209 @@ export const ReportsDashboard: React.FC = () => {
     category: CategorizationResult | null;
   }>({ open: false, doctorName: '', category: null });
   const [doctors, setDoctors] = useState<UserProfile[]>([]);
+  const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [doctorSchedules, setDoctorSchedules] = useState<DoctorDaySchedule[]>([]);
 
   const [pharmacyReports, setPharmacyReports] = useState<PharmacySalesReportMeta[]>([]);
   const [selectedReportId, setSelectedReportId] = useState('');
   const [pharmacyAllRows, setPharmacyAllRows] = useState<PharmacySaleRow[]>([]);
+  const [showMissingMedicines, setShowMissingMedicines] = useState(false);
   const [pharmacyDateStart, setPharmacyDateStart] = useState(getGuatemalaToday());
   const [pharmacyDateEnd, setPharmacyDateEnd] = useState(getGuatemalaToday());
   const [pharmacyConsultations, setPharmacyConsultations] = useState<Consultation[]>([]);
-  const [pharmacyPathologyFilter, setPharmacyPathologyFilter] = useState<string>('all');
+  const [pharmacyGroupFilter, setPharmacyGroupFilter] = useState<'all' | 'target' | 'general'>('all');
+  const [pharmacySpecialtyFilter, setPharmacySpecialtyFilter] = useState<string>('all');
+  const [showPharmacyMissingMedicines, setShowPharmacyMissingMedicines] = useState(false);
+  // Filtro de especialidad para el tablero de calidad (G: especialidades objetivo + neurología general)
+  const [qualitySpecialtyFilter, setQualitySpecialtyFilter] = useState<string>('all');
+  const [reportOriginFilter, setReportOriginFilter] = useState<string>('all');
+  const [appointmentCreatorFilter, setAppointmentCreatorFilter] = useState<string>('all');
+  const [appointmentConfirmedFilter, setAppointmentConfirmedFilter] = useState<string>('all');
+  const [appointmentPaidFilter, setAppointmentPaidFilter] = useState<string>('all');
+  const [appointmentCheckedInFilter, setAppointmentCheckedInFilter] = useState<string>('all');
+  const [appointmentDoctorFilter, setAppointmentDoctorFilter] = useState<string>('all');
+  const [appointmentStatusFilter, setAppointmentStatusFilter] = useState<string>('all');
+  const [appointmentDetailPage, setAppointmentDetailPage] = useState(1);
+
+  const patientOriginById = useMemo(() => new Map(
+    [...allPatients, ...allExtraPatients].map(patient => [
+      patient.id,
+      String(patient.origin || '').trim() || 'Sin dato',
+    ])
+  ), [allPatients, allExtraPatients]);
+
+  const originOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    [...allPatients, ...allExtraPatients].forEach(patient => {
+      const origin = String(patient.origin || '').trim() || 'Sin dato';
+      counts.set(origin, (counts.get(origin) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => a.value.localeCompare(b.value, 'es'));
+  }, [allPatients, allExtraPatients]);
+
+  const originFilteredPatientIds = useMemo(() => {
+    if (reportOriginFilter === 'all') return null;
+    return new Set(
+      [...allPatients, ...allExtraPatients]
+        .filter(patient => (String(patient.origin || '').trim() || 'Sin dato') === reportOriginFilter)
+        .map(patient => patient.id)
+    );
+  }, [allPatients, allExtraPatients, reportOriginFilter]);
+
+  useEffect(() => {
+    if (reportOriginFilter !== 'all' && !originOptions.some(option => option.value === reportOriginFilter)) {
+      setReportOriginFilter('all');
+    }
+  }, [originOptions, reportOriginFilter]);
+
+  const patients = useMemo(
+    () => originFilteredPatientIds ? allPatients.filter(patient => originFilteredPatientIds.has(patient.id)) : allPatients,
+    [allPatients, originFilteredPatientIds]
+  );
+  const extraPatients = useMemo(
+    () => originFilteredPatientIds ? allExtraPatients.filter(patient => originFilteredPatientIds.has(patient.id)) : allExtraPatients,
+    [allExtraPatients, originFilteredPatientIds]
+  );
+  const consultations = useMemo(
+    () => originFilteredPatientIds ? allConsultations.filter(c => originFilteredPatientIds.has(c.patientId)) : allConsultations,
+    [allConsultations, originFilteredPatientIds]
+  );
+  const appointments = useMemo(
+    () => originFilteredPatientIds ? allAppointments.filter(a => originFilteredPatientIds.has(a.patientId)) : allAppointments,
+    [allAppointments, originFilteredPatientIds]
+  );
+
+  const userNameById = useMemo(() => new Map(
+    allUsers.map(user => [user.uid, user.name || user.email || user.uid])
+  ), [allUsers]);
+
+  const appointmentAuditSummary = useMemo(() => {
+    const rows = new Map<string, {
+      uid: string;
+      name: string;
+      created: number;
+      confirmed: number;
+      paid: number;
+      checkedIn: number;
+      cancelled: number;
+      noShow: number;
+    }>();
+    const ensure = (uid?: string) => {
+      if (!uid) return null;
+      const existing = rows.get(uid);
+      if (existing) return existing;
+      const next = {
+        uid,
+        name: userNameById.get(uid) || uid,
+        created: 0,
+        confirmed: 0,
+        paid: 0,
+        checkedIn: 0,
+        cancelled: 0,
+        noShow: 0,
+      };
+      rows.set(uid, next);
+      return next;
+    };
+    appointments.forEach(appointment => {
+      const created = ensure(appointment.createdBy);
+      if (created) {
+        created.created += 1;
+        if (appointment.status === 'cancelled') created.cancelled += 1;
+        if (appointment.status === 'no_show') created.noShow += 1;
+      }
+      const confirmed = ensure(appointment.confirmedBy);
+      if (confirmed) confirmed.confirmed += 1;
+      const paid = ensure(appointment.paidBy);
+      if (paid) paid.paid += 1;
+      const checkedIn = ensure(appointment.checkedInBy);
+      if (checkedIn) checkedIn.checkedIn += 1;
+    });
+    return Array.from(rows.values()).sort((a, b) => b.created - a.created || a.name.localeCompare(b.name, 'es'));
+  }, [appointments, userNameById]);
+
+  const appointmentUserOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    appointments.forEach(appointment => {
+      [appointment.createdBy, appointment.confirmedBy, appointment.paidBy, appointment.checkedInBy]
+        .filter((uid): uid is string => !!uid)
+        .forEach(uid => {
+          if (!map.has(uid)) map.set(uid, userNameById.get(uid) || uid);
+        });
+    });
+    return Array.from(map, ([uid, name]) => ({ uid, name }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'es'));
+  }, [appointments, userNameById]);
+
+  const appointmentDoctorOptions = useMemo(
+    () => Array.from(new Set(appointments.map(appointment => appointment.doctorName).filter(Boolean)))
+      .sort((a, b) => a.localeCompare(b, 'es')),
+    [appointments]
+  );
+
+  const appointmentStatusOptions = useMemo(
+    () => Array.from(new Set(appointments.map(appointment => appointment.status).filter(Boolean)))
+      .sort((a, b) => a.localeCompare(b, 'es')),
+    [appointments]
+  );
+
+  const filteredAppointmentsForAudit = useMemo(() => {
+    const matchesUser = (uid: string | undefined, filter: string) => filter === 'all' || uid === filter;
+    return appointments.filter(appointment => {
+      if (!matchesUser(appointment.createdBy, appointmentCreatorFilter)) return false;
+      if (!matchesUser(appointment.confirmedBy, appointmentConfirmedFilter)) return false;
+      if (!matchesUser(appointment.paidBy, appointmentPaidFilter)) return false;
+      if (!matchesUser(appointment.checkedInBy, appointmentCheckedInFilter)) return false;
+      if (appointmentDoctorFilter !== 'all' && appointment.doctorName !== appointmentDoctorFilter) return false;
+      if (appointmentStatusFilter !== 'all' && appointment.status !== appointmentStatusFilter) return false;
+      return true;
+    });
+  }, [
+    appointments,
+    appointmentCreatorFilter,
+    appointmentConfirmedFilter,
+    appointmentPaidFilter,
+    appointmentCheckedInFilter,
+    appointmentDoctorFilter,
+    appointmentStatusFilter,
+  ]);
+
+  const appointmentDetailTotalPages = Math.max(
+    1,
+    Math.ceil(filteredAppointmentsForAudit.length / APPOINTMENT_AUDIT_PAGE_SIZE)
+  );
+  const appointmentDetailCurrentPage = Math.min(appointmentDetailPage, appointmentDetailTotalPages);
+  const pagedAppointmentsForAudit = useMemo(() => {
+    const start = (appointmentDetailCurrentPage - 1) * APPOINTMENT_AUDIT_PAGE_SIZE;
+    return filteredAppointmentsForAudit.slice(start, start + APPOINTMENT_AUDIT_PAGE_SIZE);
+  }, [filteredAppointmentsForAudit, appointmentDetailCurrentPage]);
+  const appointmentDetailPageNumbers = useMemo(() => {
+    const total = appointmentDetailTotalPages;
+    const current = appointmentDetailCurrentPage;
+    const windowSize = 5;
+    const start = Math.max(1, Math.min(current - Math.floor(windowSize / 2), total - windowSize + 1));
+    const end = Math.min(total, start + windowSize - 1);
+    return Array.from({ length: end - start + 1 }, (_, index) => start + index);
+  }, [appointmentDetailTotalPages, appointmentDetailCurrentPage]);
+
+  useEffect(() => {
+    setAppointmentDetailPage(1);
+  }, [filteredAppointmentsForAudit]);
+
+  const clearAppointmentFilters = () => {
+    setAppointmentCreatorFilter('all');
+    setAppointmentConfirmedFilter('all');
+    setAppointmentPaidFilter('all');
+    setAppointmentCheckedInFilter('all');
+    setAppointmentDoctorFilter('all');
+    setAppointmentStatusFilter('all');
+  };
+  const [overviewSpecialtyView, setOverviewSpecialtyView] = useState<'target' | 'general'>('target');
+  const [consultationGoals, setConsultationGoals] = useState<AnnualConsultationGoals | null>(null);
+  // Selector de vista para el gráfico Semana ISO (J2)
+  const [isoChartView, setIsoChartView] = useState<string>('all');
   const [uploadingPharmacy, setUploadingPharmacy] = useState(false);
   const [showPharmacyUploadModal, setShowPharmacyUploadModal] = useState(false);
   const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
@@ -231,8 +502,11 @@ export const ReportsDashboard: React.FC = () => {
 
   const [showMissingModal, setShowMissingModal] = useState(false);
   const [showSpecialtyModal, setShowSpecialtyModal] = useState<'total' | 'new' | 're' | null>(null);
+  const [showTargetSpecialtiesModal, setShowTargetSpecialtiesModal] = useState(false);
+  const [showTargetFillRateModal, setShowTargetFillRateModal] = useState(false);
   const [showUnfinishedConsultationsModal, setShowUnfinishedConsultationsModal] = useState(false);
   const [showDoctorsNotPrescribingModal, setShowDoctorsNotPrescribingModal] = useState(false);
+  const [showTargetReferralsModal, setShowTargetReferralsModal] = useState(false);
   const [showMegaExportModal, setShowMegaExportModal] = useState(false);
   const [megaExporting, setMegaExporting] = useState(false);
 
@@ -249,20 +523,6 @@ export const ReportsDashboard: React.FC = () => {
     return () => window.removeEventListener('keydown', handleEsc);
   }, [selectedMoleculeForModal, selectedMedicationForModal]);
 
-  // Load inventory with stock for pharmacy fill rate calculations
-  useEffect(() => {
-    const loadInventory = async () => {
-        try {
-          const meds = await getAllMedicines();
-          setAllCatalogMeds(meds);
-          setInventoryWithStock(meds.filter(m => !m.isExternal));
-        } catch (e) {
-          console.error('Error loading inventory for pharmacy fill rate:', e);
-        }
-      };
-      loadInventory();
-    }, []);
-
     // Load pathologies catalog and hydrate diagnosis category cache on mount
     useEffect(() => {
       const loadPathologiesAndCache = async () => {
@@ -277,6 +537,56 @@ export const ReportsDashboard: React.FC = () => {
     }, []);
 
   const range = useMemo(() => getDateRange(startDate, endDate), [startDate, endDate]);
+  const reportYear = useMemo(() => Number(startDate.slice(0, 4)), [startDate]);
+
+  const sumGoalsInRange = useCallback((totals: number[]) => {
+    const [startY, startM, startD] = startDate.split('-').map(Number);
+    const [endY, endM, endD] = endDate.split('-').map(Number);
+    const isSameYear = startY === endY && startY === reportYear;
+    const daysInMonth = (year: number, month: number) => new Date(year, month, 0).getDate();
+    if (!isSameYear) return totals.reduce((a, b) => a + b, 0);
+    let sum = 0;
+    const sM = (startM || 1) - 1;
+    const eM = (endM || 1) - 1;
+    for (let i = sM; i <= eM; i++) {
+      const monthGoal = totals[i] || 0;
+      const totalDays = daysInMonth(reportYear, i + 1);
+      if (sM === eM) {
+        const daysSelected = (endD || 1) - (startD || 1) + 1;
+        sum += monthGoal * (daysSelected / totalDays);
+      } else if (i === sM) {
+        const daysSelected = totalDays - (startD || 1) + 1;
+        sum += monthGoal * (daysSelected / totalDays);
+      } else if (i === eM) {
+        const daysSelected = endD || 1;
+        sum += monthGoal * (daysSelected / totalDays);
+      } else {
+        sum += monthGoal;
+      }
+    }
+    return Math.round(sum);
+  }, [startDate, endDate, reportYear]);
+
+  const primeraGoalPeriod = useMemo(
+    () => consultationGoals ? sumGoalsInRange(consultationGoals.primeraConsulta.total) : null,
+    [consultationGoals, sumGoalsInRange]
+  );
+  const reconsultaGoalPeriod = useMemo(
+    () => consultationGoals ? sumGoalsInRange(consultationGoals.reconsulta.total) : null,
+    [consultationGoals, sumGoalsInRange]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    // Cargar metas de consulta por especialidad
+    consultationGoalsService.get(reportYear).then(cGoals => {
+      if (!cancelled) setConsultationGoals(cGoals);
+    }).catch(() => {
+      console.error('No se pudieron cargar las metas de consulta');
+    });
+
+    return () => { cancelled = true; };
+  }, [reportYear]);
 
   const periodLabel = useMemo(() => {
     const fmt = (d: string) => {
@@ -288,31 +598,41 @@ export const ReportsDashboard: React.FC = () => {
   }, [startDate, endDate]);
 
   const refreshData = async () => {
+    const requestId = ++refreshRequestId.current;
     setLoading(true);
+    setReportDataError(false);
     try {
-      const [patientsRange, consultationsRange, appointmentsRange, doctorList, inventoryList, externalList, scheduleList] = await Promise.all([
+      const [patientsRange, consultationsRange, appointmentsRange, doctorList, userList, inventoryList, externalList, scheduleList, catalogMeds] = await Promise.all([
         reportsService.getPatientsByRange(range.start, range.end),
         reportsService.getConsultationsByRange(range.start, range.end),
         reportsService.getAppointmentsByRange(range.start, range.end),
         reportsService.getDoctors(),
+        getAllUsers().catch(() => [] as UserProfile[]),
         reportsService.getInventoryMedicines(),
         reportsService.getExternalMedicines(),
-        reportsService.getDoctorSchedulesByRange(startDate, endDate).catch(() => [] as DoctorDaySchedule[])
+        reportsService.getDoctorSchedulesByRange(startDate, endDate).catch(() => [] as DoctorDaySchedule[]),
+        getAllMedicines()
       ]);
 
       const appointmentPatientIds = Array.from(new Set(appointmentsRange.map(a => a.patientId).filter(Boolean)));
       const knownIds = new Set(patientsRange.map(p => p.id));
-      const missingIds = appointmentPatientIds.filter(id => !knownIds.has(id));
+      const relatedPatientIds = new Set([...appointmentPatientIds, ...consultationsRange.map(c => c.patientId).filter(Boolean)]);
+      const missingIds = Array.from(relatedPatientIds).filter(id => !knownIds.has(id));
       const extra = await reportsService.getPatientsByIds(missingIds);
+      if (requestId !== refreshRequestId.current) return;
 
-      setPatients(patientsRange);
-      setConsultations(consultationsRange);
-      setAppointments(appointmentsRange);
-      setExtraPatients(extra);
+      setAllPatients(patientsRange);
+      setAllConsultations(consultationsRange);
+      setAllAppointments(appointmentsRange);
+      setAllExtraPatients(extra);
       setDoctors(doctorList);
+      setAllUsers(userList);
       setInventoryMeds(inventoryList);
       setDoctorSchedules(scheduleList);
       setExternalMeds(externalList);
+      setAllCatalogMeds(catalogMeds);
+      setInventoryWithStock(catalogMeds.filter(m => !m.isExternal));
+      setInventoryLoadStatus('loaded');
 
       if (!selectedDoctorId && doctorList.length > 0) {
         setSelectedDoctorId(doctorList[0].uid);
@@ -323,15 +643,19 @@ export const ReportsDashboard: React.FC = () => {
         setSelectedMedicineName(topMeds[0]);
       }
     } catch (error) {
+      if (requestId !== refreshRequestId.current) return;
       console.error('Error loading reports data', error);
+      setReportDataError(true);
+      setInventoryLoadStatus('error');
       toast.error('No se pudo cargar la data de reportes');
     } finally {
-      setLoading(false);
+      if (requestId === refreshRequestId.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    setPharmacyPathologyFilter('all');
+    setPharmacyGroupFilter('all');
+    setPharmacySpecialtyFilter('all');
     refreshData();
   }, [startDate, endDate]);
 
@@ -348,7 +672,10 @@ export const ReportsDashboard: React.FC = () => {
 
   useEffect(() => {
     pharmacySalesService.listReports()
-      .then(setPharmacyReports)
+      .then(reports => {
+        setPharmacyReports(reports);
+        if (reports.length > 0) setSelectedReportId(current => current || reports[0].id);
+      })
       .catch(() => setPharmacyReports([]));
   }, []);
 
@@ -453,6 +780,10 @@ export const ReportsDashboard: React.FC = () => {
     });
   }, [pharmacyAllRows, pharmacyDateStart, pharmacyDateEnd]);
 
+  const pharmacySalesSummary = useMemo(() => {
+    return calculatePharmacySalesSummary(pharmacyRows, allCatalogMeds);
+  }, [pharmacyRows, allCatalogMeds]);
+
   const handleUploadPharmacyReport = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -548,44 +879,67 @@ export const ReportsDashboard: React.FC = () => {
     });
   }, [arrivedAppointments, consultations]);
 
-  // --- Filtro por patología en Farmacia ---
-  const consultationPathologyMap = useMemo(() => {
-    const map = new Map<string, string>();
-    consultations.forEach(c => {
-      const cat = categorizeDiagnosisSync(
-        c.diagnosis || c.reasonForConsultation,
-        pathologies
-      );
-      map.set(c.id || '', cat.category);
-    });
-    return map;
-  }, [consultations, pathologies]);
+  const closedPharmacyConsultations = useMemo(
+    () => getClosedConsultations(consultations),
+    [consultations]
+  );
 
-  const availablePathologies = useMemo(() => {
+  const availablePharmacySpecialties = useMemo(() => {
     const counts = new Map<string, number>();
-    consultations.forEach(c => {
-      const cat = categorizeDiagnosisSync(
-        c.diagnosis || c.reasonForConsultation,
-        pathologies
-      );
-      counts.set(cat.category, (counts.get(cat.category) || 0) + 1);
-    });
+    closedPharmacyConsultations
+      .filter(c => {
+        if (pharmacyGroupFilter === 'all') return true;
+        const isTarget = isTargetSpecialty(c.doctorSpecialty);
+        return pharmacyGroupFilter === 'target' ? isTarget : !isTarget;
+      })
+      .forEach(c => {
+        const specialty = (c.doctorSpecialty || 'Sin especialidad').trim();
+        counts.set(specialty, (counts.get(specialty) || 0) + 1);
+      });
     return Array.from(counts.entries())
       .map(([name, count]) => ({ name, count }))
-      .filter(p => p.name !== 'Otro')
-      .sort((a, b) => b.count - a.count);
-  }, [consultations, pathologies]);
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'es'));
+  }, [closedPharmacyConsultations, pharmacyGroupFilter]);
+
+  useEffect(() => {
+    if (pharmacySpecialtyFilter === 'all') return;
+    if (!availablePharmacySpecialties.some(item => item.name === pharmacySpecialtyFilter)) {
+      setPharmacySpecialtyFilter('all');
+    }
+  }, [availablePharmacySpecialties, pharmacySpecialtyFilter]);
 
   const filteredPharmacyConsultations = useMemo(() => {
-    if (pharmacyPathologyFilter === 'all') return consultations;
-    return consultations.filter(c =>
-      consultationPathologyMap.get(c.id || '') === pharmacyPathologyFilter
-    );
-  }, [consultations, consultationPathologyMap, pharmacyPathologyFilter]);
+    return closedPharmacyConsultations.filter(c => {
+      if (pharmacyGroupFilter !== 'all') {
+        const isTarget = isTargetSpecialty(c.doctorSpecialty);
+        if (pharmacyGroupFilter === 'target' ? !isTarget : isTarget) return false;
+      }
+      if (pharmacySpecialtyFilter !== 'all') {
+        const specialty = (c.doctorSpecialty || 'Sin especialidad').trim();
+        if (specialty !== pharmacySpecialtyFilter) return false;
+      }
+      return true;
+    });
+  }, [closedPharmacyConsultations, pharmacyGroupFilter, pharmacySpecialtyFilter]);
 
   const pharmacyFillRate = useMemo(() => {
     return calculatePharmacyFillRate(filteredPharmacyConsultations, inventoryWithStock);
   }, [filteredPharmacyConsultations, inventoryWithStock]);
+
+  const showPharmacyMissingStockColumn = useMemo(
+    () => pharmacyFillRate.missingMedicines.some(med => !med.isExternal),
+    [pharmacyFillRate.missingMedicines]
+  );
+
+  const prescriptionCoverageByType = useMemo(() => {
+    const completed = filteredPharmacyConsultations;
+    const summarize = (type: 'Nueva' | 'Reconsulta') => {
+      const group = completed.filter(c => c.consultationType === type);
+      const withPrescription = group.filter(c => !!c.prescription?.length).length;
+      return { total: group.length, withPrescription, rate: group.length ? withPrescription / group.length * 100 : 0 };
+    };
+    return { new: summarize('Nueva'), revisit: summarize('Reconsulta') };
+  }, [filteredPharmacyConsultations]);
 
   const weeklyFillRate = useMemo(() => {
     const range = getDateRange(startDate, endDate);
@@ -593,21 +947,19 @@ export const ReportsDashboard: React.FC = () => {
   }, [filteredPharmacyConsultations, inventoryWithStock, startDate, endDate]);
 
   const kpis = useMemo(() => {
-    const totalConsultations = consultations.length;
+    const closedConsultationSummary = summarizeClosedConsultations(consultations);
     const totalAppointments = appointments.length;
     const totalArrived = arrivedAppointments.length;
     const noShows = appointments.filter(a => a.status === 'no_show').length;
     const totalPrescriptionItems = prescriptionItems.reduce((acc, item) => acc + (item.quantity || 1), 0);
-    const newConsultations = consultations.filter(c => c.consultationType === 'Nueva' && (c.status === 'finished' || c.status === 'delivered')).length;
-    const reConsultations = consultations.filter(c => c.consultationType === 'Reconsulta' && (c.status === 'finished' || c.status === 'delivered')).length;
     return {
-      totalConsultations,
+      totalConsultations: closedConsultationSummary.total,
       totalAppointments,
       totalArrived,
       noShows,
       totalPrescriptionItems,
-      newConsultations,
-      reConsultations,
+      newConsultations: closedConsultationSummary.newConsultations,
+      reConsultations: closedConsultationSummary.reConsultations,
       missingAppointments
     };
   }, [consultations, appointments, arrivedAppointments, prescriptionItems, missingAppointments]);
@@ -622,6 +974,152 @@ export const ReportsDashboard: React.FC = () => {
       (!c.prescription || c.prescription.length === 0)
     );
   }, [consultations]);
+
+  const unfinishedByDoctor = useMemo(() => {
+    const byDoctor = new Map<string, { doctorName: string; count: number }>();
+    unfinishedConsultationsList.forEach(consultation => {
+      const doctorName = consultation.doctorName || 'Médico sin asignar';
+      const item = byDoctor.get(doctorName) || { doctorName, count: 0 };
+      item.count += 1;
+      byDoctor.set(doctorName, item);
+    });
+    return Array.from(byDoctor.values()).sort((a, b) => b.count - a.count || a.doctorName.localeCompare(b.doctorName, 'es'));
+  }, [unfinishedConsultationsList]);
+
+  const noPrescriptionByDoctor = useMemo(() => {
+    const byDoctor = new Map<string, { doctorName: string; count: number }>();
+    doctorsNotPrescribingList.forEach(consultation => {
+      const doctorName = consultation.doctorName || 'Médico sin asignar';
+      const item = byDoctor.get(doctorName) || { doctorName, count: 0 };
+      item.count += 1;
+      byDoctor.set(doctorName, item);
+    });
+    return Array.from(byDoctor.values()).sort((a, b) => b.count - a.count || a.doctorName.localeCompare(b.doctorName, 'es'));
+  }, [doctorsNotPrescribingList]);
+
+  const specialtyReports = useMemo(() =>
+    summarizeSpecialtyReports(consultations, inventoryWithStock, isTargetSpecialty),
+    [consultations, inventoryWithStock]);
+  const selectedSpecialtySummary = specialtyReports[overviewSpecialtyView];
+  const overviewFillRate = useMemo(() => {
+    const closed = getClosedConsultations(consultations);
+    const group = closed.filter(c => overviewSpecialtyView === 'target'
+      ? isTargetSpecialty(c.doctorSpecialty)
+      : !isTargetSpecialty(c.doctorSpecialty));
+    return calculatePharmacyFillRate(group, inventoryWithStock);
+  }, [consultations, inventoryWithStock, overviewSpecialtyView]);
+  const showOverviewMissingStockColumn = useMemo(
+    () => overviewFillRate.missingMedicines.some(med => !med.isExternal),
+    [overviewFillRate.missingMedicines]
+  );
+  const targetSpecialtyBreakdown = useMemo(() => {
+    const grouped = new Map<string, { total: number; newCount: number; revisitCount: number; withPrescription: number }>();
+    getClosedConsultations(consultations).filter(item => isTargetSpecialty(item.doctorSpecialty)).forEach(item => {
+      const specialty = (item.doctorSpecialty || 'Sin especialidad').trim();
+      const metrics = grouped.get(specialty) || { total: 0, newCount: 0, revisitCount: 0, withPrescription: 0 };
+      metrics.total += 1;
+      if (item.consultationType === 'Nueva') metrics.newCount += 1;
+      if (item.consultationType === 'Reconsulta') metrics.revisitCount += 1;
+      if (item.prescription?.length) metrics.withPrescription += 1;
+      grouped.set(specialty, metrics);
+    });
+    return Array.from(grouped, ([specialty, metrics]) => ({ specialty, ...metrics }))
+      .sort((a, b) => b.total - a.total || a.specialty.localeCompare(b.specialty, 'es'));
+  }, [consultations]);
+
+  const targetGoalRows = useMemo(() => {
+    if (!consultationGoals) {
+      return targetSpecialtyBreakdown.map(item => ({ ...item, goalFirst: 0, goalRevisit: 0 }))
+        .sort((a, b) => b.total - a.total || a.specialty.localeCompare(b.specialty, 'es'));
+    }
+    const firstGoals = consultationGoals.primeraConsulta.specialties.filter(item => item.category === 'objetivo');
+    const reGoals = consultationGoals.reconsulta.specialties.filter(item => item.category === 'objetivo');
+    const specialtyNames = Array.from(new Set([
+      ...firstGoals.map(item => item.specialty),
+      ...reGoals.map(item => item.specialty),
+    ]));
+    const matchesGoal = (actual: string, goal: string) => {
+      const a = normalizeSpecialty(actual);
+      const g = normalizeSpecialty(goal);
+      return !!a && !!g && (a.includes(g) || g.includes(a));
+    };
+    const matchedActualIndexes = new Set<number>();
+    const rows = specialtyNames.map(specialty => {
+      const firstGoal = firstGoals.find(item => item.specialty === specialty);
+      const reGoal = reGoals.find(item => item.specialty === specialty);
+      const actualRows = targetSpecialtyBreakdown.filter((item, index) => {
+        if (matchedActualIndexes.has(index)) return false;
+        const match = matchesGoal(item.specialty, specialty);
+        if (match) matchedActualIndexes.add(index);
+        return match;
+      });
+      return {
+        specialty,
+        goalFirst: firstGoal ? sumGoalsInRange(firstGoal.values) : 0,
+        goalRevisit: reGoal ? sumGoalsInRange(reGoal.values) : 0,
+        newCount: actualRows.reduce((sum, item) => sum + item.newCount, 0),
+        revisitCount: actualRows.reduce((sum, item) => sum + item.revisitCount, 0),
+        total: actualRows.reduce((sum, item) => sum + item.total, 0),
+        withPrescription: actualRows.reduce((sum, item) => sum + item.withPrescription, 0),
+      };
+    });
+    targetSpecialtyBreakdown.forEach((item, index) => {
+      if (matchedActualIndexes.has(index)) return;
+      rows.push({
+        specialty: item.specialty,
+        goalFirst: 0,
+        goalRevisit: 0,
+        newCount: item.newCount,
+        revisitCount: item.revisitCount,
+        total: item.total,
+        withPrescription: item.withPrescription,
+      });
+    });
+    return rows.sort((a, b) => b.total - a.total || a.specialty.localeCompare(b.specialty, 'es'));
+  }, [consultationGoals, targetSpecialtyBreakdown, sumGoalsInRange]);
+
+  const targetGoalTotals = useMemo(() => {
+    const goalFirst = targetGoalRows.reduce((sum, item) => sum + item.goalFirst, 0);
+    const goalRevisit = targetGoalRows.reduce((sum, item) => sum + item.goalRevisit, 0);
+    return { goalFirst, goalRevisit, total: goalFirst + goalRevisit };
+  }, [targetGoalRows]);
+
+  const targetFillRateRows = useMemo(() => {
+    const grouped = new Map<string, Consultation[]>();
+    getClosedConsultations(consultations)
+      .filter(item => isTargetSpecialty(item.doctorSpecialty))
+      .forEach(item => {
+        const specialty = (item.doctorSpecialty || 'Sin especialidad').trim();
+        const list = grouped.get(specialty) || [];
+        list.push(item);
+        grouped.set(specialty, list);
+      });
+    return Array.from(grouped.entries())
+      .map(([specialty, list]) => {
+        const fillRate = calculatePharmacyFillRate(list, inventoryWithStock);
+        const complete = fillRate.buckets['100%'];
+        return {
+          specialty,
+          totalRecipes: fillRate.totalRecipes,
+          complete,
+          completeRate: fillRate.totalRecipes > 0 ? (complete / fillRate.totalRecipes) * 100 : 0,
+          missing: fillRate.missingMedicines.length,
+          incomplete: fillRate.totalRecipes - complete,
+        };
+      })
+      .sort((a, b) => b.totalRecipes - a.totalRecipes || a.specialty.localeCompare(b.specialty, 'es'));
+  }, [consultations, inventoryWithStock]);
+
+  const specialExamOrderRows = useMemo(() => getSpecialExamOrderRows(consultations), [consultations]);
+  const selectedSpecialtyLabel = overviewSpecialtyView === 'target' ? 'Especialidades objetivo' : 'Neurología general';
+  const selectedPrescriptionClasses = reportToneClasses(selectedSpecialtySummary.total > 0
+    ? rateTone(selectedSpecialtySummary.prescriptionRate, 80, 50) : 'neutral');
+  const selectedFillClasses = reportToneClasses(selectedSpecialtySummary.withPrescription > 0
+    ? rateTone(selectedSpecialtySummary.fillableRate, 80, 50) : 'neutral');
+  const allPrescriptionClasses = reportToneClasses(specialtyReports.all.total > 0
+    ? rateTone(specialtyReports.all.prescriptionRate, 80, 50) : 'neutral');
+  const allFillClasses = reportToneClasses(specialtyReports.all.withPrescription > 0
+    ? rateTone(specialtyReports.all.fillableRate, 80, 50) : 'neutral');
 
   const noPrescriptionReasonsSummary = useMemo(() => {
     const map = new Map<string, number>();
@@ -798,18 +1296,19 @@ export const ReportsDashboard: React.FC = () => {
   // diagnosisTable logic but computing categories with the new system.)
 
   const diagnosisTable = useMemo(() => {
+    const closedConsultations = getClosedConsultations(consultations);
     let CATEGORIES: string[] = [];
     
     if (diagnosisGroupBy === 'specialty') {
       const specSet = new Set<string>();
-      consultations.forEach(c => {
+      closedConsultations.forEach(c => {
         if (c.doctorSpecialty) specSet.add(c.doctorSpecialty);
       });
       CATEGORIES = Array.from(specSet).sort();
       if (CATEGORIES.length === 0) CATEGORIES = ['Sin especialidad'];
     } else if (diagnosisGroupBy === 'doctor') {
       const docSet = new Set<string>();
-      consultations.forEach(c => {
+      closedConsultations.forEach(c => {
         if (c.doctorName) docSet.add(c.doctorName);
       });
       CATEGORIES = Array.from(docSet).sort();
@@ -836,7 +1335,7 @@ export const ReportsDashboard: React.FC = () => {
 
     for (const cat of CATEGORIES) {
       for (const tipo of TYPES) {
-        const matching = consultations.filter(c => {
+        const matching = closedConsultations.filter(c => {
           if (c.consultationType !== tipo) return false;
           
           if (diagnosisGroupBy === 'specialty') {
@@ -868,10 +1367,8 @@ export const ReportsDashboard: React.FC = () => {
           (c.prescription || []).some(p => !p.isExternal)
         ).length;
 
-        // % Exámenes = has referralGroups with content
-        const withExams = matching.filter(c =>
-          (c.referralGroups || []).length > 0
-        ).length;
+        // % Exámenes = cualquier examen diagnóstico (sueltos, grupos, resonancia o EEG)
+        const withExams = matching.filter(consultationHasDiagnosticExams).length;
 
         // % Referencia interna = has specialtyReferrals with content
         const withReferral = matching.filter(c =>
@@ -908,13 +1405,11 @@ export const ReportsDashboard: React.FC = () => {
 
     // Totals
     const totalCount = rows.reduce((acc, r) => acc + r.count, 0);
-    const totalWithPharmacy = consultations.filter(c =>
+    const totalWithPharmacy = closedConsultations.filter(c =>
       (c.prescription || []).some(p => !p.isExternal)
     ).length;
-    const totalWithExams = consultations.filter(c =>
-      (c.referralGroups || []).length > 0
-    ).length;
-    const totalWithReferral = consultations.filter(c =>
+    const totalWithExams = closedConsultations.filter(consultationHasDiagnosticExams).length;
+    const totalWithReferral = closedConsultations.filter(c =>
       (c.specialtyReferrals || []).length > 0
     ).length;
 
@@ -1362,11 +1857,106 @@ export const ReportsDashboard: React.FC = () => {
     return Array.from(set).sort();
   }, [prescriptionItems, activeIngredientMap]);
 
+  // --- QUALITY CONTROL DASHBOARD METRICS ---
+  const qualityControlMetrics = useMemo(() => {
+    // Filtro por especialidad seleccionada (G1)
+    const matchesFilter = (c: Consultation): boolean => {
+      if (qualitySpecialtyFilter === 'all') return true;
+      if (qualitySpecialtyFilter === 'neurologia_general') {
+        return isGeneralNeurology((c as any).doctorSpecialty);
+      }
+      const s = normalizeSpecialty((c as any).doctorSpecialty);
+      return s.includes(qualitySpecialtyFilter);
+    };
+    const periodConsultations = consultations.filter(matchesFilter);
+    const filteredConsultations = periodConsultations.filter(c => c.status === 'finished' || c.status === 'delivered');
+    const total = filteredConsultations.length || 1;
+    const withPrescription = filteredConsultations.filter(c => c.prescription && c.prescription.length > 0).length;
+    const withDiagnosticExams = filteredConsultations.filter(consultationHasDiagnosticExams).length;
+    const withSpecialistReferrals = filteredConsultations.filter(c => c.specialtyReferrals && c.specialtyReferrals.length > 0).length;
+    const unfinished = periodConsultations.filter(c => c.status !== 'finished' && c.status !== 'delivered').length;
+    const totalDuplicateClusters = duplicateClusters.length;
+    const resolvedClusters = duplicateClusters.filter(c => c.hasRule).length;
+    const duplicateResolutionRate = totalDuplicateClusters > 0 ? (resolvedClusters / totalDuplicateClusters) * 100 : 100;
+    const dataQualityRate = qualityData.total > 0 ? (qualityData.ok / qualityData.total) * 100 : 100;
+
+    // Métricas separadas: especialidades objetivo vs las demás
+    const isTarget = (c: Consultation) => isTargetSpecialty((c as any).doctorSpecialty);
+    const targetConsultations = filteredConsultations.filter(isTarget);
+    const generalNeurologyConsultations = filteredConsultations.filter(c => isGeneralNeurology((c as any).doctorSpecialty));
+    const otherConsultations = filteredConsultations.filter(c => !isTarget(c) && !isGeneralNeurology((c as any).doctorSpecialty));
+    const rateOf = (list: Consultation[], pred: (c: Consultation) => boolean) =>
+      list.length > 0 ? (list.filter(pred).length / list.length) * 100 : 0;
+    const splitRates = (list: Consultation[]) => ({
+      total: list.length,
+      prescriptionRate: rateOf(list, c => !!(c.prescription && c.prescription.length > 0)),
+      diagnosticExamRate: rateOf(list, consultationHasDiagnosticExams),
+      specialistReferralRate: rateOf(list, c => !!(c.specialtyReferrals && c.specialtyReferrals.length > 0)),
+    });
+
+    return {
+      closedCount: filteredConsultations.length,
+      withPrescription,
+      withDiagnosticExams,
+      withSpecialistReferrals,
+      unfinished,
+      prescriptionRate: (withPrescription / total) * 100,
+      diagnosticExamRate: (withDiagnosticExams / total) * 100,
+      specialistReferralRate: (withSpecialistReferrals / total) * 100,
+      duplicateResolutionRate,
+      dataQualityRate,
+      target: splitRates(targetConsultations),
+      generalNeurology: splitRates(generalNeurologyConsultations),
+      other: splitRates(otherConsultations),
+      targetBySpecialty: [
+        { key: 'epilepsia', label: 'Epilepsia' },
+        { key: 'parkinson', label: 'Parkinson' },
+        { key: 'dolor', label: 'Dolor Agudo' },
+        { key: 'tumor', label: 'Tumores Cerebrales' },
+      ].map(({ key, label }) => {
+        const list = filteredConsultations.filter(c => {
+          const s = ((c as any).doctorSpecialty || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+          return s.includes(key);
+        });
+        return {
+          label,
+          count: list.length,
+          percentage: total > 0 ? (list.length / total) * 100 : 0,
+        };
+      }),
+      totalDuplicateClusters,
+      resolvedClusters,
+    };
+  }, [consultations, unfinishedConsultationsList, duplicateClusters, qualityData, qualitySpecialtyFilter]);
+
+  // Datos para el gráfico Semana ISO (J2) — filtrable por especialidad objetivo/general
+  const isoChartData = useMemo(() => {
+    const matchesView = (c: Consultation): boolean => {
+      if (isoChartView === 'all') return true;
+      if (isoChartView === 'neurologia_general') return isGeneralNeurology((c as any).doctorSpecialty);
+      return normalizeSpecialty((c as any).doctorSpecialty).includes(isoChartView);
+    };
+    const filtered = consultations.filter(matchesView);
+    const byWeek = new Map<string, number>();
+    filtered.forEach(c => {
+      const d = new Date(c.date || Date.now());
+      const week = getIsoWeekKey(d);
+      byWeek.set(week, (byWeek.get(week) || 0) + 1);
+    });
+    return Array.from(byWeek.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .slice(-12)
+      .map(([week, count]) => ({ week, count }));
+  }, [consultations, isoChartView]);
+
   const selectedDoctor = useMemo(() => doctors.find(d => d.uid === selectedDoctorId), [doctors, selectedDoctorId]);
 
   const doctorStats = useMemo(() => {
-    const doctorConsultations = consultations.filter(c => c.doctorId === selectedDoctorId);
-    const doctorAppointments = appointments.filter(a => a.doctorId === selectedDoctorId);
+    const doctorNameFallback = selectedDoctor?.name;
+    const matchesSelectedDoctor = (doctorId?: string, doctorName?: string) =>
+      doctorId === selectedDoctorId || (!doctorId && !!doctorNameFallback && doctorName === doctorNameFallback);
+    const doctorConsultations = consultations.filter(c => matchesSelectedDoctor(c.doctorId, c.doctorName));
+    const doctorAppointments = appointments.filter(a => matchesSelectedDoctor(a.doctorId, a.doctorName));
     const finishedConsultations = doctorConsultations.filter(c => c.status === 'finished' || c.status === 'delivered');
     const abandonedCount = doctorConsultations.filter(c => c.status === 'abandoned').length;
     const totalConsultations = finishedConsultations.length;
@@ -1382,6 +1972,8 @@ export const ReportsDashboard: React.FC = () => {
       isAbandoned: boolean;
       isOverTime: boolean;
       isAtypical: boolean;
+      extraMinutes: number;
+      extraCounted: boolean;
     };
     type WeekData = {
       billableMinutes: number;
@@ -1398,10 +1990,12 @@ export const ReportsDashboard: React.FC = () => {
       const weekKey = getIsoWeekKey(start);
       const appt = doctorAppointments.find(a => a.id === cons.appointmentId);
       const estimated = appt ? getAppointmentDurationMinutes(appt) : (cons.consultationType === 'Nueva' ? 60 : 30);
-      const real = getRealDurationMinutes(cons);
+      const real = getRealDurationMinutes(cons, appt);
       const billable = getBillableMinutes(cons, appt);
       const isOverTime = real !== null && real > estimated;
       const isAtypical = real !== null && real < 2;
+      const extraMinutes = real !== null ? getExtraMinutes(real, estimated) : 0;
+      const extraCounted = (appt as any)?.extraTimeCounted === true;
 
       const current = weeklyData.get(weekKey) || { billableMinutes: 0, realMinutes: 0, estimatedMinutes: 0, entries: [] };
       current.billableMinutes += billable;
@@ -1415,7 +2009,9 @@ export const ReportsDashboard: React.FC = () => {
         billableMinutes: billable,
         isAbandoned: false,
         isOverTime,
-        isAtypical
+        isAtypical,
+        extraMinutes,
+        extraCounted
       });
       weeklyData.set(weekKey, current);
     });
@@ -1436,14 +2032,18 @@ export const ReportsDashboard: React.FC = () => {
         billableMinutes: 0,
         isAbandoned: true,
         isOverTime: false,
-        isAtypical: false
+        isAtypical: false,
+        extraMinutes: 0,
+        extraCounted: false
       });
       weeklyData.set(weekKey, current);
     });
 
-    const totalWeeks = weeklyData.size || 1;
+    const activeWeeks = Array.from(weeklyData.values()).filter(data =>
+      data.entries.some(entry => !entry.isAbandoned)
+    ).length || 1;
     const totalBillableMinutes = Array.from(weeklyData.values()).reduce((acc, val) => acc + val.billableMinutes, 0);
-    const avgWeeklyMinutes = totalBillableMinutes / totalWeeks;
+    const avgWeeklyMinutes = totalBillableMinutes / activeWeeks;
     const avgWeeklyHours = avgWeeklyMinutes / 60;
 
     // --- Contracted hours (from schedule for this doctor) ---
@@ -1493,6 +2093,83 @@ export const ReportsDashboard: React.FC = () => {
     const inventoryPct = totalPrescriptionCount > 0 ? (internalCount / totalPrescriptionCount) * 100 : 0;
     const externalPct = totalPrescriptionCount > 0 ? (externalCount / totalPrescriptionCount) * 100 : 0;
 
+    // Control de tiempo: normal, extra y total (fuente: checkedInAt/checkedOutAt)
+    let totalElapsedMinutes = 0;
+    let totalNormalMinutes = 0;
+    let totalExtraMinutes = 0;
+    let includedExtraMinutes = 0;
+    let checkedInCount = 0;
+    const timeControlDetails: Array<{
+      appointmentId: string;
+      patientName: string;
+      checkedInAt?: number;
+      checkedInBy?: string;
+      checkedOutAt?: number;
+      checkedOutBy?: string;
+      autoCheckedOut?: boolean;
+      timeCounted?: boolean;
+      elapsed: number | null;
+      estimated: number;
+      extraMinutes: number;
+      extraCounted: boolean;
+    }> = [];
+    const noCheckInList: Array<{
+      appointmentId: string;
+      patientName: string;
+      date: string;
+      status: string;
+      doctorName: string;
+    }> = [];
+
+    finishedConsultations.forEach(cons => {
+      const appt = doctorAppointments.find(a => a.id === cons.appointmentId);
+      const elapsed = getRealDurationMinutes(cons, appt);
+      if (elapsed === null) {
+        // Sin registro de tiempo — agregar a la lista de "sin ingreso"
+        if (appt) {
+          noCheckInList.push({
+            appointmentId: appt.id || '',
+            patientName: appt.patientName || 'Sin nombre',
+            date: appt.date ? new Date(appt.date).toLocaleDateString('es-GT', { timeZone: 'America/Guatemala' }) : 'N/A',
+            status: appt.status || 'N/A',
+            doctorName: appt.doctorName || 'N/A',
+          });
+        }
+        return;
+      }
+      checkedInCount++;
+      const estimated = appt ? getAppointmentDurationMinutes(appt) : (cons.consultationType === 'Nueva' ? 60 : 30);
+      const isCounted = (appt as any)?.timeCounted !== false;
+      const isAuto = (appt as any)?.autoCheckedOut === true;
+      const extraMinutes = getExtraMinutes(elapsed, estimated);
+      const extraCounted = (appt as any)?.extraTimeCounted === true;
+
+      // Solo sumar a los totales si el administrador/doctor decidió contabilizar.
+      // En auto-cerradas se cuenta solo hasta el fin estimado (sin hora extra).
+      if (isCounted) {
+        const countedMinutes = isAuto ? Math.min(elapsed, estimated) : elapsed;
+        totalElapsedMinutes += countedMinutes;
+        totalNormalMinutes += getNormalMinutes(countedMinutes, estimated);
+        totalExtraMinutes += isAuto ? 0 : extraMinutes;
+        if (!isAuto && extraCounted) includedExtraMinutes += extraMinutes;
+      }
+
+      timeControlDetails.push({
+        appointmentId: appt?.id || '',
+        patientName: appt?.patientName || cons.patientName || 'Sin nombre',
+        checkedInAt: (appt as any)?.checkedInAt,
+        checkedInBy: (appt as any)?.checkedInBy,
+        checkedOutAt: (appt as any)?.checkedOutAt,
+        checkedOutBy: (appt as any)?.checkedOutBy,
+        autoCheckedOut: (appt as any)?.autoCheckedOut,
+        timeCounted: (appt as any)?.timeCounted !== false,
+        elapsed,
+        estimated,
+        extraMinutes,
+        extraCounted,
+      });
+    });
+
     return {
       totalConsultations,
       newConsultations,
@@ -1500,6 +2177,7 @@ export const ReportsDashboard: React.FC = () => {
       abandonedCount,
       avgWeeklyMinutes,
       avgWeeklyHours,
+      activeWeeks,
       attendedHours,
       contractedHours,
       utilizationPct,
@@ -1510,9 +2188,17 @@ export const ReportsDashboard: React.FC = () => {
       internalCount,
       totalPrescriptionCount,
       inventoryPct,
-      externalPct
+      externalPct,
+      // Control de tiempo
+      totalElapsedMinutes,
+      totalNormalMinutes,
+      totalExtraMinutes,
+      includedExtraMinutes,
+      checkedInCount,
+      timeControlDetails,
+      noCheckInList,
     };
-  }, [appointments, consultations, prescriptionItems, selectedDoctorId, doctors, doctorSchedules, range]);
+  }, [appointments, consultations, prescriptionItems, selectedDoctorId, doctors, doctorSchedules, range, selectedDoctor]);
 
   const selectedDoctorWeekData = useMemo(() => {
     if (!selectedDoctorWeek) return null;
@@ -1583,6 +2269,21 @@ export const ReportsDashboard: React.FC = () => {
     }
     return performPharmacyMatch(pharmacyRows, pharmacyConsultations, medicineIndex);
   }, [pharmacyRows, pharmacyConsultations, medicineIndex]);
+
+  const unmatchedPrescribedProducts = useMemo(() => {
+    const byProduct = new Map<string, { productName: string; quantity: number; patients: Set<string>; prescriptions: number }>();
+    pharmacyMatch.prescribedOnly.forEach(item => {
+      const productName = item.productName || 'Medicamento sin nombre';
+      const entry = byProduct.get(productName) || { productName, quantity: 0, patients: new Set<string>(), prescriptions: 0 };
+      entry.quantity += item.prescribedQuantity || 0;
+      entry.patients.add(item.patientName || item.patientId || 'Paciente sin identificar');
+      entry.prescriptions += 1;
+      byProduct.set(productName, entry);
+    });
+    return Array.from(byProduct.values())
+      .map(item => ({ ...item, patientCount: item.patients.size }))
+      .sort((a, b) => b.quantity - a.quantity || a.productName.localeCompare(b.productName, 'es'));
+  }, [pharmacyMatch.prescribedOnly]);
 
   const handleExportQuality = async () => {
     const workbook = new ExcelJS.Workbook();
@@ -1828,6 +2529,25 @@ export const ReportsDashboard: React.FC = () => {
     await downloadWorkbook(workbook, `Reporte_Medicamentos_${startDate}_${endDate}.xlsx`);
   };
 
+  const handleExportTopExternal = async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Top Productos Externos', { views: [{ showGridLines: false }] });
+    sheet.columns = [{ width: 8 }, { width: 50 }, { width: 18 }];
+
+    addWorkbookTitle(sheet, 'TOP PRODUCTOS EXTERNOS MÁS RECETADOS', `Rango: ${startDate} a ${endDate}`);
+
+    sheet.getRow(5).values = ['#', 'PRODUCTO', 'INCIDENCIA'];
+    applyHeaderStyle(sheet.getRow(5), 'FFE11D48');
+
+    let rowIndex = 6;
+    filteredMedicineStats.externalMedicines.slice(0, 50).forEach((item, idx) => {
+      sheet.getRow(rowIndex).values = [idx + 1, item.name, `${item.count} veces`];
+      rowIndex++;
+    });
+
+    await downloadWorkbook(workbook, `Top_Productos_Externos_${startDate}_${endDate}.xlsx`);
+  };
+
   const handleExportDoctor = async () => {
     if (!selectedDoctor) return;
     const workbook = new ExcelJS.Workbook();
@@ -2039,6 +2759,25 @@ export const ReportsDashboard: React.FC = () => {
     await downloadWorkbook(workbook, `Match_Farmacia_Completo_${selected.fileName}.xlsx`);
   };
 
+  const handleSpecialExamOrderExport = async (rows: SpecialExamOrderRow[]) => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Resonancias y EEG', { views: [{ showGridLines: false }] });
+    addWorkbookTitle(sheet, 'RESONANCIAS Y EEG INDICADOS', `Rango: ${startDate} a ${endDate} · ${rows.length} órdenes`);
+    sheet.getRow(5).values = ['Fecha', 'Estudio', 'Tipo', 'Paciente', 'Médico que indicó', 'Estado', 'ID de consulta'];
+    applyHeaderStyle(sheet.getRow(5), 'FF4338CA');
+    const categories = { resonance: 'Resonancia', 'super-eeg': 'Super EEG', eeg: 'Otros EEG' };
+    const statuses = { in_progress: 'En curso', finished: 'Finalizada', delivered: 'Entregada' };
+    rows.forEach((row, index) => {
+      sheet.getRow(index + 6).values = [
+        formatDate(row.date), row.examName, categories[row.category], row.patientName,
+        row.doctorName, statuses[row.status], row.consultationId,
+      ];
+    });
+    [18, 36, 20, 34, 32, 18, 28].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
+    sheet.autoFilter = { from: 'A5', to: `G${Math.max(6, rows.length + 5)}` };
+    await downloadWorkbook(workbook, `Resonancias_EEG_Indicados_${startDate}_${endDate}.xlsx`);
+  };
+
   const handleMegaExport = async () => {
     setMegaExporting(true);
     try {
@@ -2109,9 +2848,31 @@ export const ReportsDashboard: React.FC = () => {
     setEndDate(isoEnd.toLocaleDateString('en-CA'));
   };
 
+  const contribucionMeta = (goal: number | null, actual: number) => {
+    if (goal === null || goal <= 0) {
+      return <p className="mt-1 text-[11px] font-semibold text-brand-200">Sin meta configurada</p>;
+    }
+    const pct = goal > 0 ? (actual / goal) * 100 : null;
+    const tone = goalTone(actual, goal);
+    const toneClass = tone === 'good'
+      ? 'text-emerald-200'
+      : tone === 'warning'
+        ? 'text-amber-200'
+        : tone === 'bad'
+          ? 'text-rose-200'
+          : 'text-brand-200';
+    return (
+      <p className="mt-1 text-[11px] font-semibold text-brand-100">
+        {reportOriginFilter === 'all' ? 'Meta' : 'Meta global'} {formatNumber(goal)} · Cumplimiento{' '}
+        <span className={`font-bold ${toneClass}`}>{pct === null ? '—' : `${pct.toFixed(1)}%`}</span>
+      </p>
+    );
+  };
+
   const tabList = [
     { id: 'overview', label: 'Resumen', icon: BarChart3 },
     { id: 'clinics', label: 'Clínicas', icon: Building2 },
+    { id: 'secretary', label: 'Citas', icon: Calendar },
     { id: 'quality', label: 'Calidad', icon: ShieldCheck },
     { id: 'medicines', label: 'Medicamentos', icon: Pill },
     { id: 'doctors', label: 'Médicos', icon: Stethoscope },
@@ -2153,6 +2914,30 @@ export const ReportsDashboard: React.FC = () => {
             <span className="text-slate-400 text-base">a</span>
             <input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} className="text-base font-bold text-slate-600 bg-transparent outline-none" />
           </div>
+          <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2">
+            <Users className="w-4 h-4 text-slate-400" />
+            <select
+              aria-label="Filtrar reportes por origen del paciente"
+              value={reportOriginFilter}
+              onChange={e => setReportOriginFilter(e.target.value)}
+              className="max-w-[220px] bg-transparent text-base font-bold text-slate-600 outline-none"
+            >
+              <option value="all">Todos los orígenes</option>
+              {originOptions.map(option => (
+                <option key={option.value} value={option.value}>{option.value} ({option.count})</option>
+              ))}
+            </select>
+            {reportOriginFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setReportOriginFilter('all')}
+                aria-label="Limpiar filtro de origen"
+                className="shrink-0 rounded-full p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
           <button onClick={refreshData} className="p-2 bg-brand-600 text-white rounded-xl hover:bg-brand-700 shadow">
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -2177,6 +2962,17 @@ export const ReportsDashboard: React.FC = () => {
         </div>
       </div>
 
+      <div aria-label="Significado de los colores de los indicadores" className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700">
+        <span className="font-bold text-slate-800">Indicadores:</span>
+        {(['good', 'warning', 'bad', 'neutral'] as const).map(tone => (
+          <span key={tone} className="inline-flex items-center gap-1.5">
+            <span className={`h-3 w-3 rounded-full ${REPORT_TONE_STYLES[tone].dot}`} aria-hidden="true" />
+            {REPORT_TONE_STYLES[tone].text}
+          </span>
+        ))}
+        <span className="text-slate-500">Cada indicador usa la meta o regla indicada en su tarjeta.</span>
+      </div>
+
       {activeTab === 'overview' && (
         <div className="space-y-6">
           {/* NOTA EXPLICATIVA PARA ADMINISTRADORES */}
@@ -2192,7 +2988,7 @@ export const ReportsDashboard: React.FC = () => {
           </div>
 
           {/* KPI CARDS */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
             {/* 1. Total Consultas — CARD PRINCIPAL */}
             <motion.div 
               className="bg-gradient-to-br from-brand-600 to-brand-700 rounded-3xl p-6 text-white shadow-xl relative overflow-hidden hover:shadow-2xl transition-all"
@@ -2210,64 +3006,58 @@ export const ReportsDashboard: React.FC = () => {
                 </div>
               </div>
               
-              <div className="mt-5 grid grid-cols-3 gap-3 border-t border-white/20 pt-4">
+              <div className="mt-5 space-y-2 border-t border-white/20 pt-4">
                 <div 
-                  className="cursor-pointer group/new bg-white/5 hover:bg-white/10 p-3 rounded-xl transition-colors"
+                  className="cursor-pointer group/new bg-white/5 hover:bg-white/10 px-3 py-2.5 rounded-xl transition-colors"
                   onClick={() => setShowSpecialtyModal('new')}
                 >
-                  <p className="text-sm text-brand-200 uppercase tracking-wider font-bold">Nuevas</p>
-                  <div className="flex items-center justify-between mt-1">
-                    <p className="text-xl font-bold text-white">{formatNumber(kpis.newConsultations)}</p>
-                    <ChevronRight className="w-4 h-4 text-brand-300 group-hover/new:text-white group-hover/new:translate-x-1 transition-all" />
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="min-w-0 text-sm leading-tight text-brand-200 uppercase tracking-wide font-bold">Nuevas</p>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <p className="text-xl font-bold text-white">{formatNumber(kpis.newConsultations)}</p>
+                      <ChevronRight className="w-4 h-4 text-brand-300 group-hover/new:text-white group-hover/new:translate-x-1 transition-all" />
+                    </div>
                   </div>
+                  {contribucionMeta(primeraGoalPeriod, kpis.newConsultations)}
                 </div>
                 
                 <div 
-                  className="cursor-pointer group/re bg-white/5 hover:bg-white/10 p-3 rounded-xl transition-colors"
+                  className="cursor-pointer group/re bg-white/5 hover:bg-white/10 px-3 py-2.5 rounded-xl transition-colors"
                   onClick={() => setShowSpecialtyModal('re')}
                 >
-                  <p className="text-sm text-brand-200 uppercase tracking-wider font-bold">Reconsultas</p>
-                  <div className="flex items-center justify-between mt-1">
-                    <p className="text-xl font-bold text-white">{formatNumber(kpis.reConsultations)}</p>
-                    <ChevronRight className="w-4 h-4 text-brand-300 group-hover/re:text-white group-hover/re:translate-x-1 transition-all" />
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="min-w-0 text-sm leading-tight text-brand-200 uppercase tracking-wide font-bold">Reconsultas</p>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <p className="text-xl font-bold text-white">{formatNumber(kpis.reConsultations)}</p>
+                      <ChevronRight className="w-4 h-4 text-brand-300 group-hover/re:text-white group-hover/re:translate-x-1 transition-all" />
+                    </div>
                   </div>
+                  {contribucionMeta(reconsultaGoalPeriod, kpis.reConsultations)}
                 </div>
 
-                <div 
-                  className="cursor-pointer group/unf bg-white/5 hover:bg-white/10 p-3 rounded-xl transition-colors"
+                <button
+                  type="button"
                   onClick={() => setShowUnfinishedConsultationsModal(true)}
+                  className="mt-1 w-full rounded-xl bg-amber-300/15 px-3 py-2.5 text-left transition-colors hover:bg-amber-300/25 focus:outline-none focus:ring-2 focus:ring-amber-200"
                 >
-                  <p className="text-sm text-brand-200 uppercase tracking-wider font-bold">No final.</p>
-                  <div className="flex items-center justify-between mt-1">
-                    <p className="text-xl font-bold text-white">{formatNumber(unfinishedConsultationsList.length)}</p>
-                    <ChevronRight className="w-4 h-4 text-brand-300 group-hover/unf:text-white group-hover/unf:translate-x-1 transition-all" />
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="min-w-0 text-sm leading-tight font-bold uppercase tracking-wide text-amber-100">Consultas no finalizadas</p>
+                    <span className="shrink-0 rounded-full bg-amber-300/30 px-2.5 py-0.5 text-sm font-bold text-white">
+                      {formatNumber(unfinishedConsultationsList.length)}
+                    </span>
                   </div>
-                </div>
+                  <p className="mt-1 text-[11px] font-semibold text-amber-100">
+                    {formatNumber(unfinishedByDoctor.length)} {unfinishedByDoctor.length === 1 ? 'médico' : 'médicos'} con pendientes
+                    {' · '}
+                    {formatNumber(unfinishedConsultationsList.filter(c => c.consultationType === 'Nueva').length)} nuevas
+                    {' · '}
+                    {formatNumber(unfinishedConsultationsList.filter(c => c.consultationType === 'Reconsulta').length)} reconsultas
+                  </p>
+                </button>
               </div>
 
               <div className="mt-4 flex items-center text-sm text-brand-100 font-bold gap-1">
-                <span className="text-white opacity-80">Haz clic en cualquier número para ver desglose por especialidad</span>
-              </div>
-            </motion.div>
-
-            {/* 2. Unfinished Consultations */}
-            <motion.div 
-              className="bg-gradient-to-br from-amber-500 to-amber-600 rounded-3xl p-6 text-white shadow-xl relative overflow-hidden hover:shadow-2xl transition-all"
-            >
-              <div 
-                className="cursor-pointer group flex justify-between items-start"
-                onClick={() => setShowUnfinishedConsultationsModal(true)}
-              >
-                <div>
-                  <p className="text-base tracking-widest text-amber-100 font-bold">Consultas no Finalizadas</p>
-                  <h3 className="text-4xl font-bold mt-2 group-hover:scale-105 transition-transform origin-left">{formatNumber(unfinishedConsultationsList.length)}</h3>
-                </div>
-                <div className="bg-white/10 p-2 rounded-xl group-hover:bg-white/20 transition-colors">
-                  <AlertCircle className="w-5 h-5 text-white" />
-                </div>
-              </div>
-              <div className="mt-4 flex items-center text-sm text-amber-100 font-bold gap-1 pt-4 border-t border-white/20">
-                <span className="text-white opacity-80">Haz clic para ver el detalle de pacientes y estatus</span>
+                <span className="text-white opacity-80">Haz clic en total, nuevas o reconsultas para ver el desglose</span>
               </div>
             </motion.div>
 
@@ -2291,7 +3081,290 @@ export const ReportsDashboard: React.FC = () => {
                 <span className="text-white opacity-80">Haz clic para ver los motivos de no prescripción</span>
               </div>
             </motion.div>
+
+            {/* 4. Recetas y surtibilidad de todas las especialidades */}
+            <div className={`rounded-3xl border p-6 shadow-sm ${allPrescriptionClasses.bg}`}>
+              <p className={`text-sm font-bold uppercase tracking-wide ${allPrescriptionClasses.label}`}>Consultas con receta</p>
+              <p className={`mt-2 text-4xl font-bold ${allPrescriptionClasses.value}`}>{specialtyReports.all.prescriptionRate.toFixed(1)}%</p>
+              <p className="mt-1 text-sm text-slate-700">{specialtyReports.all.withPrescription} de {specialtyReports.all.total} consultas finalizadas</p>
+              <div className="mt-5 border-t border-slate-200 pt-4">
+                <p className={`text-sm font-semibold ${allFillClasses.label}`}>Recetas surtibles al 100%</p>
+                {inventoryLoadStatus === 'loaded' ? (
+                  <p className={`mt-1 text-xl font-bold ${allFillClasses.value}`}>
+                    {specialtyReports.all.fillablePrescriptions} de {specialtyReports.all.withPrescription}
+                    <span className="ml-2 text-base font-semibold">({specialtyReports.all.fillableRate.toFixed(1)}%)</span>
+                  </p>
+                ) : <p className="mt-1 text-sm text-amber-800">{inventoryLoadStatus === 'loading' ? 'Cargando inventario…' : 'No se pudo cargar el inventario'}</p>}
+                <p className="mt-2 text-xs text-slate-600">Según existencias actuales de Farmacia; sin meta de surtibilidad configurada.</p>
+              </div>
+            </div>
           </div>
+
+          <section className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-bold text-slate-800">Resumen de {selectedSpecialtyLabel.toLowerCase()}</h3>
+                <p className="text-sm text-slate-500">{overviewSpecialtyView === 'target' ? 'Epilepsia, Parkinson, dolor y tumores' : 'Especialidades no objetivo (Neurología general)'} en el periodo seleccionado.</p>
+              </div>
+              <label className="flex items-center gap-2 text-sm font-semibold text-slate-600">
+                Grupo de especialidades
+                <select
+                  aria-label="Seleccionar grupo de especialidades del resumen"
+                  value={overviewSpecialtyView}
+                  onChange={e => setOverviewSpecialtyView(e.target.value as 'target' | 'general')}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="target">Especialidades objetivo</option>
+                  <option value="general">Neurología general</option>
+                </select>
+              </label>
+            </div>
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+              {overviewSpecialtyView === 'target' ? (
+                <button type="button" onClick={() => setShowTargetSpecialtiesModal(true)} aria-label="Ver detalle de consultas objetivo por especialidad" className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-left cursor-pointer hover:bg-emerald-100 focus:outline-none focus:ring-2 focus:ring-emerald-500">
+                  <p className="text-xs font-bold uppercase tracking-wide text-emerald-700">Consultas objetivo</p>
+                  <p className="mt-1 text-2xl font-bold text-emerald-900">{formatNumber(selectedSpecialtySummary.total)}</p>
+                  {targetGoalTotals.total > 0 ? (
+                    <p className="mt-1 text-xs font-semibold text-emerald-800">
+                      {reportOriginFilter === 'all' ? 'Meta' : 'Meta global'} {formatNumber(targetGoalTotals.total)} · Cumplimiento{' '}
+                      <span className={goalTone(selectedSpecialtySummary.total, targetGoalTotals.total) === 'good' ? 'text-emerald-700' : goalTone(selectedSpecialtySummary.total, targetGoalTotals.total) === 'warning' ? 'text-amber-700' : 'text-rose-700'}>
+                        {((selectedSpecialtySummary.total / targetGoalTotals.total) * 100).toFixed(1)}%
+                      </span>
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-xs font-semibold text-emerald-800">Sin meta configurada</p>
+                  )}
+                  <p className="mt-2 text-xs font-semibold text-emerald-800">Ver detalle por especialidad →</p>
+                </button>
+              ) : (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+                <p className="text-xs font-bold uppercase tracking-wide text-emerald-700">{overviewSpecialtyView === ('target' as string) ? 'Consultas objetivo' : 'Consultas generales'}</p>
+                <p className="mt-1 text-2xl font-bold text-emerald-900">{formatNumber(selectedSpecialtySummary.total)}</p>
+                </div>
+              )}
+              <div className={`rounded-xl border p-4 ${selectedPrescriptionClasses.bg}`}>
+                <p className={`text-xs font-bold uppercase tracking-wide ${selectedPrescriptionClasses.label}`}>Con receta</p>
+                <p className={`mt-1 text-2xl font-bold ${selectedPrescriptionClasses.value}`}>{selectedSpecialtySummary.prescriptionRate.toFixed(1)}%</p>
+                <p className="text-xs text-slate-600">{selectedSpecialtySummary.withPrescription} de {selectedSpecialtySummary.total}</p>
+                <p className="text-xs text-slate-600">🟢 ≥80% · 🟡 50-79% · 🔴 &lt;50%</p>
+              </div>
+              <div className={`rounded-xl border p-4 ${selectedFillClasses.bg}`}>
+                <p className={`text-xs font-bold uppercase tracking-wide ${selectedFillClasses.label}`}>Recetas surtibles</p>
+                {inventoryLoadStatus === 'loaded' ? <>
+                  <p className={`mt-1 text-2xl font-bold ${selectedFillClasses.value}`}>{selectedSpecialtySummary.fillableRate.toFixed(1)}%</p>
+                  <p className="text-xs text-slate-600">{selectedSpecialtySummary.fillablePrescriptions} de {selectedSpecialtySummary.withPrescription} surtibles al 100%</p>
+                </> : <p className="mt-1 text-sm text-amber-800">{inventoryLoadStatus === 'loading' ? 'Cargando inventario…' : 'Inventario no disponible'}</p>}
+                {overviewSpecialtyView === 'target' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowTargetFillRateModal(true)}
+                    aria-label="Ver porcentaje de recetas completas por especialidad objetivo"
+                    className="group mt-3 flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2 text-left shadow-sm transition-all hover:border-slate-300 hover:shadow"
+                  >
+                    <span className="min-w-0">
+                      <span className="block text-[11px] font-bold uppercase tracking-wide text-slate-500">Detalle</span>
+                      <span className="block text-xs font-bold text-slate-800">Recetas completas</span>
+                      <span className="block text-[11px] font-semibold text-slate-500">por especialidad objetivo</span>
+                    </span>
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-100 text-slate-600 transition-colors group-hover:bg-slate-900 group-hover:text-white">
+                      <ChevronRight className="h-4 w-4" />
+                    </span>
+                  </button>
+                )}
+              </div>
+              {(() => {
+                const examTone = reportToneClasses(rateTone(selectedSpecialtySummary.examRate, 80, 50));
+                return (
+                  <div className={`rounded-xl border p-4 ${examTone.bg}`}>
+                    <p className={`text-xs font-bold uppercase tracking-wide ${examTone.label}`}>Con exámenes diagnósticos</p>
+                    <p className={`mt-1 text-2xl font-bold ${examTone.value}`}>{selectedSpecialtySummary.examRate.toFixed(1)}%</p>
+                    <p className="text-xs text-slate-600">{selectedSpecialtySummary.withExams} de {selectedSpecialtySummary.total}</p>
+                    <p className="text-xs text-slate-600">🟢 ≥80% · 🟡 50-79% · 🔴 &lt;50%</p>
+                  </div>
+                );
+              })()}
+              {(() => {
+                const refTone = reportToneClasses(rateTone(selectedSpecialtySummary.referralRate, 80, 50));
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setShowTargetReferralsModal(true)}
+                    className={`rounded-xl border p-4 text-left hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-slate-400 ${refTone.bg}`}
+                  >
+                    <p className={`text-xs font-bold uppercase tracking-wide ${refTone.label}`}>Referencias a especialidades</p>
+                    <p className={`mt-1 text-2xl font-bold ${refTone.value}`}>{selectedSpecialtySummary.referralRate.toFixed(1)}%</p>
+                    <span className="text-xs font-semibold text-slate-600">{selectedSpecialtySummary.withReferrals} de {selectedSpecialtySummary.total} · Ver detalle →</span>
+                    <p className="text-xs text-slate-600">🟢 ≥80% · 🟡 50-79% · 🔴 &lt;50%</p>
+                  </button>
+                );
+              })()}
+            </div>
+          </section>
+
+          <section className="bg-white rounded-3xl border border-amber-200 shadow-sm overflow-hidden" aria-label="Medicamentos faltantes para completar recetas">
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-amber-200 bg-amber-50 p-5">
+              <div>
+                <h3 className="flex items-center gap-2 text-lg font-bold text-amber-900">
+                  <AlertTriangle className="w-5 h-5 text-amber-600" />
+                  Medicamentos que faltaron para completar recetas
+                </h3>
+                <p className="mt-1 text-sm text-amber-700">
+                  Items recetados sin stock suficiente o marcados como externos, según el grupo seleccionado.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex rounded-xl border border-amber-200 bg-white p-1" role="group" aria-label="Grupo de especialidades para medicamentos faltantes">
+                  <button
+                    type="button"
+                    onClick={() => setOverviewSpecialtyView('target')}
+                    aria-pressed={overviewSpecialtyView === 'target'}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${overviewSpecialtyView === 'target' ? 'bg-amber-600 text-white' : 'text-amber-800 hover:bg-amber-50'}`}
+                  >
+                    Objetivo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOverviewSpecialtyView('general')}
+                    aria-pressed={overviewSpecialtyView === 'general'}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${overviewSpecialtyView === 'general' ? 'bg-amber-600 text-white' : 'text-amber-800 hover:bg-amber-50'}`}
+                  >
+                    Neurología general
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowMissingMedicines(value => !value)}
+                  aria-expanded={showMissingMedicines}
+                  aria-controls="overview-missing-medicines-panel"
+                  aria-label={showMissingMedicines ? 'Ocultar medicamentos faltantes' : 'Mostrar medicamentos faltantes'}
+                  className="rounded-lg border border-amber-200 bg-white p-2 text-amber-700 hover:bg-amber-100"
+                >
+                  <ChevronDown className={`h-5 w-5 transition-transform ${showMissingMedicines ? 'rotate-180' : ''}`} />
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 px-5 py-3 text-sm">
+              <span className="font-semibold text-slate-600">Mostrando: {selectedSpecialtyLabel}</span>
+              <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-800">
+                {overviewFillRate.missingMedicines.length} {overviewFillRate.missingMedicines.length === 1 ? 'medicamento' : 'medicamentos'}
+              </span>
+            </div>
+            {showMissingMedicines && (
+              <div id="overview-missing-medicines-panel">
+                {inventoryLoadStatus !== 'loaded' ? (
+                  <div className="p-8 text-center text-sm font-semibold text-amber-800">
+                    {inventoryLoadStatus === 'loading' ? 'Cargando inventario para calcular faltantes…' : 'No se pudo cargar el inventario.'}
+                  </div>
+                ) : overviewFillRate.missingMedicines.length === 0 ? (
+                  <div className="p-8 text-center">
+                    <CheckCircle2 className="mx-auto mb-2 h-8 w-8 text-emerald-500" />
+                    <p className="text-emerald-600 font-bold text-lg">Todos los medicamentos recetados tienen stock suficiente</p>
+                    <p className="text-sm text-slate-500 mt-1">No hay faltantes para {selectedSpecialtyLabel.toLowerCase()} en el período seleccionado.</p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="bg-amber-50">
+                        <tr className="text-left text-amber-800 text-xs uppercase tracking-widest">
+                          <th className="p-3 font-bold">Medicamento</th>
+                          <th className="p-3 font-bold text-center">Veces recetado</th>
+                          {showOverviewMissingStockColumn && <th className="p-3 font-bold text-center">Stock actual</th>}
+                          <th className="p-3 font-bold text-center">Motivo</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-amber-100">
+                        {overviewFillRate.missingMedicines.map((med, idx) => (
+                          <tr key={`${med.name}-${idx}`} className="hover:bg-amber-50/50">
+                            <td className="p-3">
+                              <div className="flex items-center gap-2">
+                                {med.isExternal && <span className="px-2 py-0.5 bg-amber-100 text-amber-700 text-[10px] font-bold rounded-full uppercase">Externo</span>}
+                                <span className="font-semibold text-slate-800">{med.name}</span>
+                              </div>
+                            </td>
+                            <td className="p-3 text-center font-bold text-slate-700">{med.timesPrescribed}</td>
+                            {showOverviewMissingStockColumn && (
+                              <td className="p-3 text-center">
+                                {!med.isExternal && (
+                                  <span className={`font-bold ${med.currentStock <= 0 ? 'text-red-600' : 'text-amber-600'}`}>
+                                    {med.currentStock}
+                                  </span>
+                                )}
+                              </td>
+                            )}
+                            <td className="p-3 text-center">
+                              <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                                med.reason === 'externo' ? 'bg-amber-100 text-amber-800' :
+                                med.reason === 'sin_stock' ? 'bg-red-100 text-red-800' :
+                                'bg-orange-100 text-orange-800'
+                              }`}>
+                                {med.reason === 'externo' ? 'Externo — comprar fuera' :
+                                 med.reason === 'sin_stock' ? 'Sin stock' : 'Stock insuficiente'}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          <SpecialExamOrdersSummary
+            rows={reportDataError ? [] : specialExamOrderRows}
+            periodLabel={periodLabel}
+            loading={loading}
+            error={reportDataError}
+            onExport={handleSpecialExamOrderExport}
+          />
+
+          <section className="grid grid-cols-1 sm:grid-cols-2 gap-3" aria-label="Indicadores de calidad del periodo">
+            <div className={`rounded-2xl border p-4 ${getRateClasses(qualityData.total ? qualityControlMetrics.dataQualityRate : null).bg}`}>
+              <p className={`text-sm font-bold ${getRateClasses(qualityData.total ? qualityControlMetrics.dataQualityRate : null).label}`}>Calidad de datos registrados</p>
+              <p className={`text-2xl font-bold ${getRateClasses(qualityData.total ? qualityControlMetrics.dataQualityRate : null).value}`}>{qualityData.total ? `${qualityControlMetrics.dataQualityRate.toFixed(0)}%` : '—'}</p>
+              <p className="text-xs text-slate-600">{qualityData.ok} de {qualityData.total} completos</p>
+              <p className="text-xs text-slate-600">Bien ≥95%, atención 90–94%, crítico &lt;90%</p>
+            </div>
+            <div className={`rounded-2xl border p-4 ${getRateClasses(qualityControlMetrics.totalDuplicateClusters ? qualityControlMetrics.duplicateResolutionRate : null).bg}`}>
+              <p className={`text-sm font-bold ${getRateClasses(qualityControlMetrics.totalDuplicateClusters ? qualityControlMetrics.duplicateResolutionRate : null).label}`}>Medicamentos resueltos</p>
+              <p className={`text-2xl font-bold ${getRateClasses(qualityControlMetrics.totalDuplicateClusters ? qualityControlMetrics.duplicateResolutionRate : null).value}`}>{qualityControlMetrics.totalDuplicateClusters ? `${qualityControlMetrics.duplicateResolutionRate.toFixed(0)}%` : '—'}</p>
+              <p className="text-xs text-slate-600">{qualityControlMetrics.resolvedClusters} de {qualityControlMetrics.totalDuplicateClusters}</p>
+              <p className="text-xs text-slate-600">Bien ≥95%, atención 90–94%, crítico &lt;90%</p>
+            </div>
+          </section>
+
+          <section className="bg-white rounded-3xl border border-indigo-200 shadow-sm p-5 space-y-4">
+            <div>
+              <h3 className="text-lg font-bold text-slate-800">Avance contra metas de consulta</h3>
+              <p className="text-sm text-slate-500">Comparación de consultas reales contra las metas configuradas por especialidad.</p>
+              {reportOriginFilter !== 'all' && (
+                <p className="mt-1 text-xs font-semibold text-slate-500">
+                  El filtro de origen aplica al real; la meta se mantiene global porque no está dividida por origen.
+                </p>
+              )}
+            </div>
+            {!consultationGoals ? (
+              <p className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-sm font-semibold text-amber-800">No hay metas de consulta configuradas para {reportYear}. Configurelas en Panel Administrativo → Metas del Mes.</p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {([
+                  { title: 'Primera Consulta', real: kpis.newConsultations, goal: primeraGoalPeriod ?? 0 },
+                  { title: 'Reconsulta', real: kpis.reConsultations, goal: reconsultaGoalPeriod ?? 0 },
+                ]).map(item => {
+                  const pct = item.goal > 0 ? (item.real / item.goal) * 100 : null;
+                  return (
+                    <div key={item.title} className={`rounded-xl border-2 p-4 text-left ${reportToneClasses(goalTone(item.real, item.goal)).bg}`}>
+                      <p className="text-sm font-bold text-slate-700">{item.title}</p>
+                      <p className="mt-2 text-2xl font-bold text-slate-900">{formatNumber(item.real)} <span className="text-sm font-medium text-slate-500">de {formatNumber(item.goal)}</span></p>
+                      <p className={`text-sm ${reportToneClasses(goalTone(item.real, item.goal)).value}`}>Cumplimiento: {pct === null ? '—' : `${pct.toFixed(1)}%`}</p>
+                      <p className="mt-1 text-xs text-slate-600">🟢 ≥100% · 🟡 80-99% · 🔴 &lt;80%</p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
 
           {/* TABLA DE DIAGNÓSTICOS AGRUPADOS */}
           <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
@@ -2598,7 +3671,7 @@ export const ReportsDashboard: React.FC = () => {
                         <td className="p-4 text-center font-medium text-slate-600">{d.newCount}</td>
                         <td className="p-4 text-center">
                           {d.newCount > 0 ? (
-                            <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-sm font-bold ${newPct >= 50 ? 'bg-emerald-50 text-emerald-700' : newPct > 0 ? 'bg-amber-50 text-amber-700' : 'bg-red-50 text-red-700'}`}>
+                            <span title="Porcentaje informativo; sin meta configurada" className={`inline-flex items-center px-2.5 py-1 rounded-full text-sm font-bold ${REPORT_TONE_STYLES.neutral.badge}`}>
                               {newPct}%
                             </span>
                           ) : (
@@ -2609,7 +3682,7 @@ export const ReportsDashboard: React.FC = () => {
                         <td className="p-4 text-center font-medium text-slate-600 border-l border-slate-100">{d.reCount}</td>
                         <td className="p-4 text-center">
                           {d.reCount > 0 ? (
-                            <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-sm font-bold ${rePct >= 50 ? 'bg-emerald-50 text-emerald-700' : rePct > 0 ? 'bg-amber-50 text-amber-700' : 'bg-red-50 text-red-700'}`}>
+                            <span title="Porcentaje informativo; sin meta configurada" className={`inline-flex items-center px-2.5 py-1 rounded-full text-sm font-bold ${REPORT_TONE_STYLES.neutral.badge}`}>
                               {rePct}%
                             </span>
                           ) : (
@@ -2631,21 +3704,296 @@ export const ReportsDashboard: React.FC = () => {
         </div>
       )}
 
+      {activeTab === 'secretary' && (
+        <div className="space-y-6">
+          <div className="flex flex-col gap-3">
+            <div>
+              <h3 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+                <Calendar className="w-5 h-5 text-blue-500" /> Citas y responsables
+              </h3>
+              <p className="text-base text-slate-500">
+                Citas del período con el usuario que las creó, confirmó, cobró y registró el ingreso.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-7">
+              <label className="flex flex-col gap-1 text-xs font-bold uppercase tracking-wide text-slate-500">
+                Creada por
+                <select
+                  aria-label="Filtrar citas por usuario que las creó"
+                  value={appointmentCreatorFilter}
+                  onChange={event => setAppointmentCreatorFilter(event.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold normal-case tracking-normal text-slate-700"
+                >
+                  <option value="all">Todos</option>
+                  {appointmentUserOptions.map(item => <option key={item.uid} value={item.uid}>{item.name}</option>)}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-bold uppercase tracking-wide text-slate-500">
+                Confirmada por
+                <select
+                  aria-label="Filtrar citas por usuario que las confirmó"
+                  value={appointmentConfirmedFilter}
+                  onChange={event => setAppointmentConfirmedFilter(event.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold normal-case tracking-normal text-slate-700"
+                >
+                  <option value="all">Todos</option>
+                  {appointmentUserOptions.map(item => <option key={item.uid} value={item.uid}>{item.name}</option>)}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-bold uppercase tracking-wide text-slate-500">
+                Cobrada por
+                <select
+                  aria-label="Filtrar citas por usuario que las cobró"
+                  value={appointmentPaidFilter}
+                  onChange={event => setAppointmentPaidFilter(event.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold normal-case tracking-normal text-slate-700"
+                >
+                  <option value="all">Todos</option>
+                  {appointmentUserOptions.map(item => <option key={item.uid} value={item.uid}>{item.name}</option>)}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-bold uppercase tracking-wide text-slate-500">
+                Ingreso por
+                <select
+                  aria-label="Filtrar citas por usuario que registró el ingreso"
+                  value={appointmentCheckedInFilter}
+                  onChange={event => setAppointmentCheckedInFilter(event.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold normal-case tracking-normal text-slate-700"
+                >
+                  <option value="all">Todos</option>
+                  {appointmentUserOptions.map(item => <option key={item.uid} value={item.uid}>{item.name}</option>)}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-bold uppercase tracking-wide text-slate-500">
+                Médico
+                <select
+                  aria-label="Filtrar citas por médico"
+                  value={appointmentDoctorFilter}
+                  onChange={event => setAppointmentDoctorFilter(event.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold normal-case tracking-normal text-slate-700"
+                >
+                  <option value="all">Todos</option>
+                  {appointmentDoctorOptions.map(name => <option key={name} value={name}>{name}</option>)}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-bold uppercase tracking-wide text-slate-500">
+                Estado
+                <select
+                  aria-label="Filtrar citas por estado"
+                  value={appointmentStatusFilter}
+                  onChange={event => setAppointmentStatusFilter(event.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold normal-case tracking-normal text-slate-700"
+                >
+                  <option value="all">Todos</option>
+                  {appointmentStatusOptions.map(status => (
+                    <option key={status} value={status}>{APPOINTMENT_STATUS_LABELS[status] || status}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  onClick={clearAppointmentFilters}
+                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  Limpiar filtros
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="rounded-2xl border border-blue-200 bg-blue-50 p-4">
+              <p className="text-xs font-bold uppercase tracking-wide text-blue-700">Citas del período</p>
+              <p className="mt-1 text-3xl font-bold text-blue-900">{formatNumber(appointments.length)}</p>
+            </div>
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4">
+              <p className="text-xs font-bold uppercase tracking-wide text-emerald-700">Finalizadas</p>
+              <p className="mt-1 text-3xl font-bold text-emerald-900">{formatNumber(appointments.filter(a => a.status === 'completed').length)}</p>
+            </div>
+            <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4">
+              <p className="text-xs font-bold uppercase tracking-wide text-amber-700">Usuarios con actividad</p>
+              <p className="mt-1 text-3xl font-bold text-amber-900">{formatNumber(appointmentAuditSummary.length)}</p>
+              <p className="mt-1 text-xs font-semibold text-amber-700">Crearon, confirmaron, cobraron o registraron ingreso</p>
+            </div>
+          </div>
+
+          <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
+            <div className="border-b border-slate-200 bg-slate-50 px-5 py-4">
+              <h4 className="font-bold text-slate-800">Actividad por usuario</h4>
+              <p className="text-sm text-slate-500">Conteo de citas creadas, confirmadas, cobradas y con ingreso registrado.</p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[620px] text-left text-sm">
+                <thead className="bg-slate-100 text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="p-4">Usuario</th>
+                    <th className="p-4 text-center">Creadas</th>
+                    <th className="p-4 text-center">Confirmadas</th>
+                    <th className="p-4 text-center">Cobradas</th>
+                    <th className="p-4 text-center">Ingresos</th>
+                    <th className="p-4 text-center">Canceladas</th>
+                    <th className="p-4 text-center">No asistió</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {appointmentAuditSummary.map(item => (
+                    <tr key={item.uid} className="hover:bg-slate-50">
+                      <td className="p-4 font-semibold text-slate-800">{item.name}</td>
+                      <td className="p-4 text-center font-bold text-slate-700">{formatNumber(item.created)}</td>
+                      <td className="p-4 text-center text-slate-600">{formatNumber(item.confirmed)}</td>
+                      <td className="p-4 text-center text-slate-600">{formatNumber(item.paid)}</td>
+                      <td className="p-4 text-center text-slate-600">{formatNumber(item.checkedIn)}</td>
+                      <td className="p-4 text-center text-rose-700">{formatNumber(item.cancelled)}</td>
+                      <td className="p-4 text-center text-amber-700">{formatNumber(item.noShow)}</td>
+                    </tr>
+                  ))}
+                  {appointmentAuditSummary.length === 0 && (
+                    <tr><td colSpan={7} className="p-8 text-center text-slate-500">No hay actividad de citas para este período.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
+            <div className="border-b border-slate-200 bg-slate-50 px-5 py-4">
+              <h4 className="font-bold text-slate-800">Detalle de citas</h4>
+              <p className="text-sm text-slate-500">Trazabilidad por cita. Los usuarios se muestran por nombre; si no existen, se muestra su identificador.</p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[1100px] text-left text-sm">
+                <thead className="bg-slate-100 text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="p-4">Fecha</th>
+                    <th className="p-4">Creada el</th>
+                    <th className="p-4">Paciente</th>
+                    <th className="p-4">Médico</th>
+                    <th className="p-4">Estado</th>
+                    <th className="p-4">Creada por</th>
+                    <th className="p-4">Confirmada por</th>
+                    <th className="p-4">Cobrada por</th>
+                    <th className="p-4">Ingreso por</th>
+                    <th className="p-4">Origen</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {pagedAppointmentsForAudit.map(appointment => {
+                    const date = appointmentToDate(appointment.date);
+                    const createdAt = appointmentToDate(appointment.createdAt);
+                    return (
+                      <tr key={appointment.id} className="hover:bg-slate-50">
+                        <td className="p-4 text-slate-600">
+                          {date ? date.toLocaleString('es-GT', { dateStyle: 'short', timeStyle: 'short' }) : '—'}
+                        </td>
+                        <td className="p-4 text-slate-600">
+                          {createdAt ? createdAt.toLocaleString('es-GT', { dateStyle: 'short', timeStyle: 'short' }) : '—'}
+                        </td>
+                        <td className="p-4 font-semibold text-slate-800">{appointment.patientName || 'Paciente sin nombre'}</td>
+                        <td className="p-4 text-slate-600">{appointment.doctorName || 'Sin médico'}</td>
+                        <td className="p-4">
+                          <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-700">
+                            {APPOINTMENT_STATUS_LABELS[appointment.status] || appointment.status}
+                          </span>
+                        </td>
+                        <td className="p-4 text-slate-600">{appointment.createdBy ? (userNameById.get(appointment.createdBy) || appointment.createdBy) : 'Sin dato'}</td>
+                        <td className="p-4 text-slate-600">{appointment.confirmedBy ? (userNameById.get(appointment.confirmedBy) || appointment.confirmedBy) : '—'}</td>
+                        <td className="p-4 text-slate-600">{appointment.paidBy ? (userNameById.get(appointment.paidBy) || appointment.paidBy) : '—'}</td>
+                        <td className="p-4 text-slate-600">{appointment.checkedInBy ? (userNameById.get(appointment.checkedInBy) || appointment.checkedInBy) : '—'}</td>
+                        <td className="p-4 text-slate-600">{patientOriginById.get(appointment.patientId) || 'Sin dato'}</td>
+                      </tr>
+                    );
+                  })}
+                  {filteredAppointmentsForAudit.length === 0 && (
+                    <tr><td colSpan={10} className="p-8 text-center text-slate-500">No hay citas para este filtro.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex flex-col gap-3 border-t border-slate-200 bg-white px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-sm text-slate-500">
+                Mostrando{' '}
+                <span className="font-bold text-slate-700">
+                  {filteredAppointmentsForAudit.length
+                    ? (appointmentDetailCurrentPage - 1) * APPOINTMENT_AUDIT_PAGE_SIZE + 1
+                    : 0}–{Math.min(appointmentDetailCurrentPage * APPOINTMENT_AUDIT_PAGE_SIZE, filteredAppointmentsForAudit.length)}
+                </span>{' '}
+                de <span className="font-bold text-slate-700">{formatNumber(filteredAppointmentsForAudit.length)}</span> citas
+              </p>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setAppointmentDetailPage(page => Math.max(1, page - 1))}
+                  disabled={appointmentDetailCurrentPage === 1}
+                  aria-label="Página anterior de citas"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" /> Anterior
+                </button>
+                {appointmentDetailPageNumbers.map(page => (
+                  <button
+                    key={page}
+                    type="button"
+                    onClick={() => setAppointmentDetailPage(page)}
+                    aria-label={`Ir a la página ${page} de citas`}
+                    aria-current={page === appointmentDetailCurrentPage ? 'page' : undefined}
+                    className={`h-8 min-w-8 rounded-lg px-2 text-xs font-bold transition-colors ${
+                      page === appointmentDetailCurrentPage
+                        ? 'bg-slate-900 text-white'
+                        : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {page}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setAppointmentDetailPage(page => Math.min(appointmentDetailTotalPages, page + 1))}
+                  disabled={appointmentDetailCurrentPage === appointmentDetailTotalPages}
+                  aria-label="Página siguiente de citas"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Siguiente <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+
       {activeTab === 'quality' && (
         <div className="space-y-6">
-          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-            <div>
+          <div className="space-y-4">
+            <div className="min-w-0">
               <h3 className="text-2xl font-bold text-slate-800 flex items-center gap-2"><ShieldCheck className="w-5 h-5 text-emerald-500" /> Control de Calidad de Datos</h3>
               <p className="text-base text-slate-500">Pacientes llegados • DPI enmascarado en menores de 18</p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+              {/* Filtro por especialidad (objetivo + neurología general) */}
+              <div className="flex min-w-0 items-center gap-2 bg-white border border-brand-200 rounded-xl px-3 py-2.5">
+                <Stethoscope className="w-4 h-4 shrink-0 text-brand-500" />
+                <select
+                  aria-label="Filtrar calidad por especialidad"
+                  value={qualitySpecialtyFilter}
+                  onChange={e => setQualitySpecialtyFilter(e.target.value)}
+                  className="min-w-0 w-full text-sm font-bold text-slate-700 bg-transparent outline-none cursor-pointer"
+                >
+                  <option value="all">Todas las especialidades</option>
+                  <option value="epilepsia">Epilepsia</option>
+                  <option value="parkinson">Parkinson</option>
+                  <option value="dolor">Dolor Agudo</option>
+                  <option value="tumor">Tumores Cerebrales</option>
+                  <option value="neurologia_general">Neurología General</option>
+                </select>
+              </div>
               {qualityData.operators.length > 0 && (
-                <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
-                  <Filter className="w-3.5 h-3.5 text-slate-400" />
+                <div className="flex min-w-0 items-center gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2.5">
+                  <Filter className="w-4 h-4 shrink-0 text-slate-400" />
                   <select
+                    aria-label="Filtrar calidad por operador"
                     value={qualityOperatorFilter}
                     onChange={e => setQualityOperatorFilter(e.target.value)}
-                    className="text-sm font-bold text-slate-600 bg-transparent outline-none cursor-pointer"
+                    className="min-w-0 w-full text-sm font-bold text-slate-700 bg-transparent outline-none cursor-pointer"
                   >
                     <option value="">Todos los operadores</option>
                     {qualityData.operators.map(op => (
@@ -2654,11 +4002,46 @@ export const ReportsDashboard: React.FC = () => {
                   </select>
                 </div>
               )}
-              <button onClick={handleExportQuality} className="px-4 py-2 text-base font-bold rounded-xl bg-slate-900 text-white flex items-center gap-2">
-                <Download className="w-4 h-4" /> Exportar Excel
+              <button onClick={handleExportQuality} className="min-h-11 px-4 py-2 text-sm font-bold rounded-xl bg-slate-900 text-white flex items-center justify-center gap-2 hover:bg-slate-800 transition-colors">
+                <Download className="w-4 h-4 shrink-0" /> Exportar Excel
               </button>
             </div>
           </div>
+
+          {/* --- TABLERO DE CONTROL DE CALIDAD --- */}
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
+            <div className="p-5 border-b bg-gradient-to-r from-brand-50 to-emerald-50">
+              <h4 className="font-bold text-slate-800 text-base flex items-center gap-2">
+                <BarChart3 className="w-4 h-4 text-brand-600" /> Tablero de Control de Calidad
+              </h4>
+              <p className="text-sm text-slate-500 mt-0.5">Resumen de indicadores clave del periodo</p>
+            </div>
+            <div className="p-5 space-y-5">
+              {/* Fila 4: Distribución por especialidad objetivo */}
+              <div>
+                <p className="text-[11px] font-bold text-slate-500 uppercase tracking-widest mb-2 flex items-center gap-1.5">
+                  <BarChart3 className="w-3.5 h-3.5 text-brand-500" /> Distribución de consultas por especialidad objetivo
+                </p>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  {qualityControlMetrics.targetBySpecialty.map(spec => (
+                    <div key={spec.label} className="bg-white rounded-xl p-3 border border-slate-200">
+                      <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest truncate">{spec.label}</p>
+                      <h4 className="text-xl font-bold text-slate-800 mt-1">{spec.percentage.toFixed(1)}%</h4>
+                      <p className="text-[10px] text-slate-400 mt-0.5">{spec.count} consultas</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+            </div>
+          </div>
+
+          {/* Gráfico de evolución de la meta mensual */}
+          <ConsultationGoalsComparison
+            consultationGoals={consultationGoals}
+            reportYear={reportYear}
+            startDate={startDate}
+          />
 
           {/* KPI Severity Cards */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -2745,6 +4128,57 @@ export const ReportsDashboard: React.FC = () => {
               <button onClick={handleExportMatrix} className="px-4 py-2 text-base font-bold rounded-xl bg-slate-900 text-white flex items-center gap-2">
                 <Download className="w-4 h-4" /> Exportar Excel
               </button>
+            </div>
+
+            {/* Selector de vista + gráfico Semana ISO (J1-J2) */}
+            <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5 mb-6">
+              <div className="flex flex-wrap items-center gap-2 mb-4">
+                <span className="text-xs font-bold text-slate-500 uppercase tracking-widest">Vista:</span>
+                {[
+                  { key: 'all', label: 'Todas' },
+                  { key: 'epilepsia', label: 'Epilepsia' },
+                  { key: 'parkinson', label: 'Parkinson' },
+                  { key: 'tumor', label: 'Tumores Cerebrales' },
+                  { key: 'dolor', label: 'Dolor Agudo' },
+                  { key: 'neurologia_general', label: 'Neurología General' },
+                ].map(v => (
+                  <button
+                    key={v.key}
+                    onClick={() => setIsoChartView(v.key)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                      isoChartView === v.key
+                        ? 'bg-brand-600 text-white border-brand-600 shadow-md'
+                        : 'bg-white text-slate-600 border-slate-200 hover:border-brand-300'
+                    }`}
+                  >
+                    {v.label}
+                  </button>
+                ))}
+              </div>
+              {isoChartData.length === 0 ? (
+                <p className="text-xs text-slate-400 italic py-6 text-center">No hay datos para esta vista.</p>
+              ) : (
+                <ResponsiveContainer width="100%" height={260}>
+                  <BarChart data={isoChartData} margin={{ top: 20, right: 10, left: 0, bottom: 5 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                    <XAxis dataKey="week" tick={{ fontSize: 12, fontWeight: 600 }} stroke="#64748b" />
+                    <YAxis tick={{ fontSize: 10 }} stroke="#94a3b8" allowDecimals={false} />
+                    <Tooltip
+                      labelFormatter={(label: string) => `Semana ISO: ${label}`}
+                      formatter={(value: number) => [`${value} consultas`, 'Atendidas']}
+                    />
+                    <Bar dataKey="count" radius={[6, 6, 0, 0]}>
+                      {isoChartData.map((_, idx) => (
+                        <Cell key={idx} fill="#2563eb" />
+                      ))}
+                      <LabelList dataKey="count" position="top" style={{ fontSize: 13, fontWeight: 700, fill: '#1e293b' }} />
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              )}
+              <p className="text-[10px] text-slate-400 mt-2">
+                Consultas por semana ISO — {isoChartView === 'all' ? 'Todas las especialidades' : isoChartView === 'neurologia_general' ? 'Neurología General' : isoChartView}. Las etiquetas muestran el total de consultas.
+              </p>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -3178,10 +4612,15 @@ export const ReportsDashboard: React.FC = () => {
 
             <div className="flex flex-col gap-4">
               <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden border-2 border-rose-100">
-                <div className="p-4 border-b bg-rose-50">
-                  <p className="text-sm font-bold text-rose-900 uppercase tracking-widest">{periodLabel}</p>
-                  <p className="text-base font-bold uppercase tracking-widest text-rose-700 mt-1">Top Productos Externos Más Recetados</p>
-                  <p className="text-sm text-rose-500 font-normal mt-1">Productos externos sugeridos con mayor número de prescripciones en el periodo.</p>
+                <div className="p-4 border-b bg-rose-50 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-bold text-rose-900 uppercase tracking-widest">{periodLabel}</p>
+                    <p className="text-base font-bold uppercase tracking-widest text-rose-700 mt-1">Top Productos Externos Más Recetados</p>
+                    <p className="text-sm text-rose-500 font-normal mt-1">Productos externos sugeridos con mayor número de prescripciones en el periodo.</p>
+                  </div>
+                  <button onClick={handleExportTopExternal} className="px-4 py-2 text-base font-bold rounded-xl bg-rose-600 text-white flex items-center gap-2 hover:bg-rose-700 transition flex-shrink-0">
+                    <Download className="w-4 h-4" /> Descargar Excel
+                  </button>
                 </div>
                 <div className="max-h-[500px] overflow-y-auto custom-scrollbar">
                   <table className="w-full text-left text-base">
@@ -3417,7 +4856,7 @@ export const ReportsDashboard: React.FC = () => {
             </div>
             <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5">
               <p className="text-sm font-bold text-slate-400 uppercase tracking-widest">Semanas Activas</p>
-              <h3 className="text-3xl font-bold text-slate-800 mt-2">{doctorStats.weeklyStats.length}</h3>
+              <h3 className="text-3xl font-bold text-slate-800 mt-2">{doctorStats.activeWeeks}</h3>
               <p className="text-sm text-slate-400 mt-2">En el periodo seleccionado</p>
             </div>
           </div>
@@ -3428,6 +4867,241 @@ export const ReportsDashboard: React.FC = () => {
               <div>
                 <p className="text-sm font-bold text-amber-800">Consultas cerradas automáticamente</p>
                 <p className="text-sm text-amber-600 mt-0.5">Este doctor tiene {doctorStats.abandonedCount} consultas que excedieron 24h sin finalizar. Estas no contabilizan como horas trabajadas.</p>
+              </div>
+            </div>
+          )}
+
+          {/* CONTROL DE TIEMPO: Normal, Extra, Total */}
+          <div>
+            <h4 className="text-lg font-bold text-slate-800 mb-1">Control de Tiempo</h4>
+            <p className="text-sm text-slate-400 mb-4">Tiempo registrado por recepción (ingreso → salida del paciente) en consultas finalizadas.</p>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="rounded-2xl border-2 border-emerald-200 bg-emerald-50 p-5">
+                <p className="text-xs font-bold text-emerald-600 uppercase tracking-widest">Tiempo Normal</p>
+                <h3 className="text-3xl font-bold text-emerald-700 mt-1">
+                  {Math.floor(doctorStats.totalNormalMinutes / 60)}h {Math.round(doctorStats.totalNormalMinutes % 60)}min
+                </h3>
+                <p className="text-xs text-emerald-500 mt-1">Dentro de la duración estimada</p>
+              </div>
+              <div className="rounded-2xl border-2 border-red-200 bg-red-50 p-5">
+                <p className="text-xs font-bold text-red-600 uppercase tracking-widest">Tiempo Extra</p>
+                <h3 className="text-3xl font-bold text-red-700 mt-1">
+                  {Math.floor(doctorStats.totalExtraMinutes / 60)}h {Math.round(doctorStats.totalExtraMinutes % 60)}min
+                </h3>
+                <p className="text-xs text-red-500 mt-1">
+                  {doctorStats.includedExtraMinutes > 0
+                    ? `${Math.round(doctorStats.includedExtraMinutes)} min incluidos como trabajados`
+                    : 'Excedió la duración estimada'}
+                </p>
+              </div>
+              <div className="rounded-2xl border-2 border-slate-200 bg-slate-50 p-5">
+                <p className="text-xs font-bold text-slate-600 uppercase tracking-widest">Tiempo Total</p>
+                <h3 className="text-3xl font-bold text-slate-800 mt-1">
+                  {Math.floor(doctorStats.totalElapsedMinutes / 60)}h {Math.round(doctorStats.totalElapsedMinutes % 60)}min
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">{doctorStats.checkedInCount} consultas con tiempo registrado</p>
+              </div>
+            </div>
+            {(() => {
+              const extraDetails = doctorStats.timeControlDetails.filter(detail =>
+                detail.extraMinutes > 0 && detail.timeCounted && !!detail.appointmentId
+              );
+              if (extraDetails.length === 0) return null;
+              const allExtraCounted = extraDetails.every(detail => detail.extraCounted);
+              return (
+                <div className="mt-3 flex flex-col gap-3 rounded-xl border border-red-200 bg-red-50 p-3 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-xs font-semibold text-red-700">
+                    Tiempo extra detectado: {Math.round(doctorStats.totalExtraMinutes)} min. Puedes incluirlo como tiempo trabajado.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextCounted = !allExtraCounted;
+                      const adminName = auth.currentUser?.displayName || auth.currentUser?.uid || 'admin';
+                      try {
+                        await Promise.all(extraDetails.map(detail =>
+                          appointmentService.setExtraTimeCounted(detail.appointmentId, nextCounted, adminName)
+                        ));
+                        setAllAppointments(prev => prev.map(appointment => {
+                          if (!extraDetails.some(detail => detail.appointmentId === appointment.id)) return appointment;
+                          return {
+                            ...appointment,
+                            extraTimeCounted: nextCounted,
+                            extraTimeDecidedBy: adminName,
+                            extraTimeDecidedAt: Date.now(),
+                          } as any;
+                        }));
+                        toast.success(nextCounted ? 'Horas extra incluidas como trabajadas' : 'Horas extra removidas de horas trabajadas');
+                      } catch (e) {
+                        console.error('Error updating extra time:', e);
+                        toast.error('No se pudo actualizar el tiempo extra');
+                      }
+                    }}
+                    className={`rounded-lg px-3 py-2 text-xs font-bold transition-colors ${
+                      allExtraCounted
+                        ? 'border border-red-300 bg-white text-red-700 hover:bg-red-100'
+                        : 'bg-red-600 text-white hover:bg-red-700'
+                    }`}
+                  >
+                    {allExtraCounted ? 'Quitar extra de horas trabajadas' : 'Incluir extra como trabajado'}
+                  </button>
+                </div>
+              );
+            })()}
+            {doctorStats.checkedInCount === 0 && (
+              <div className="mt-3 bg-blue-50 border border-blue-200 rounded-xl p-3">
+                <p className="text-xs text-blue-700">
+                  <strong>Sin datos de tiempo.</strong> El tiempo se registra cuando recepción marca "Paciente Ingresó" y el doctor finaliza la consulta.
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* Detalles de tiempo por consulta */}
+          {doctorStats.timeControlDetails.length > 0 && (
+            <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="p-4 border-b bg-slate-50">
+                <h4 className="text-sm font-bold text-slate-700 uppercase tracking-widest">Detalles de Tiempo por Consulta</h4>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50">
+                    <tr className="text-left text-slate-500 text-xs uppercase tracking-widest">
+                      <th className="p-3 font-bold">Paciente</th>
+                      <th className="p-3 font-bold text-center">Ingresó</th>
+                      <th className="p-3 font-bold text-center">Salió</th>
+                      <th className="p-3 font-bold text-center">Tiempo</th>
+                      <th className="p-3 font-bold text-center">Extra</th>
+                      <th className="p-3 font-bold text-center">Contabilizar</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {doctorStats.timeControlDetails.map((detail, idx) => (
+                      <tr key={idx} className="hover:bg-slate-50">
+                        <td className="p-3 font-semibold text-slate-800">{detail.patientName}</td>
+                        <td className="p-3 text-center text-xs">
+                          {detail.checkedInAt ? (
+                            <div>
+                              <div>{new Date(detail.checkedInAt).toLocaleTimeString('es-GT', { timeZone: 'America/Guatemala', hour: '2-digit', minute: '2-digit' })}</div>
+                              <div className="text-slate-400">por: {detail.checkedInBy || 'N/A'}</div>
+                            </div>
+                          ) : <span className="text-slate-400">—</span>}
+                        </td>
+                        <td className="p-3 text-center text-xs">
+                          {detail.checkedOutAt ? (
+                            <div>
+                              <div>{new Date(detail.checkedOutAt).toLocaleTimeString('es-GT', { timeZone: 'America/Guatemala', hour: '2-digit', minute: '2-digit' })}</div>
+                              <div className={detail.autoCheckedOut ? 'text-amber-600 font-bold' : 'text-slate-400'}>
+                                {detail.autoCheckedOut ? '⚠ Auto-cerrado' : `por: ${detail.checkedOutBy || 'N/A'}`}
+                              </div>
+                            </div>
+                          ) : <span className="text-slate-400">—</span>}
+                        </td>
+                        <td className="p-3 text-center font-bold text-slate-700">
+                          {detail.elapsed !== null ? `${Math.floor(detail.elapsed / 60)}h ${Math.round(detail.elapsed % 60)}min` : '—'}
+                        </td>
+                        <td className="p-3 text-center">
+                          {detail.extraMinutes > 0 && detail.timeCounted && detail.appointmentId ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const nextCounted = !detail.extraCounted;
+                                const adminName = auth.currentUser?.displayName || auth.currentUser?.uid || 'admin';
+                                try {
+                                  await appointmentService.setExtraTimeCounted(detail.appointmentId, nextCounted, adminName);
+                                  setAllAppointments(prev => prev.map(appointment => appointment.id === detail.appointmentId ? {
+                                    ...appointment,
+                                    extraTimeCounted: nextCounted,
+                                    extraTimeDecidedBy: adminName,
+                                    extraTimeDecidedAt: Date.now(),
+                                  } as any : appointment));
+                                  toast.success(nextCounted ? 'Extra incluido como trabajado' : 'Extra removido de horas trabajadas');
+                                } catch (e) {
+                                  console.error('Error updating extra time:', e);
+                                  toast.error('No se pudo actualizar el tiempo extra');
+                                }
+                              }}
+                              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors ${
+                                detail.extraCounted
+                                  ? 'bg-amber-100 text-amber-800 hover:bg-amber-200'
+                                  : 'border border-amber-300 bg-white text-slate-600 hover:bg-amber-50'
+                              }`}
+                            >
+                              {detail.extraCounted ? `✓ +${Math.round(detail.extraMinutes)} min` : `+ ${Math.round(detail.extraMinutes)} min`}
+                            </button>
+                          ) : <span className="text-xs text-slate-400">—</span>}
+                        </td>
+                        <td className="p-3 text-center">
+                          {detail.autoCheckedOut ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!detail.appointmentId) return;
+                                const newCounted = !detail.timeCounted;
+                                try {
+                                  const adminName = auth.currentUser?.displayName || auth.currentUser?.uid || 'admin';
+                                  await appointmentService.setTimeCounted(detail.appointmentId, newCounted, adminName);
+                                  setAllAppointments(prev => prev.map(a => a.id === detail.appointmentId ? {
+                                    ...a,
+                                    timeCounted: newCounted,
+                                    countTimeDecision: newCounted ? 'manual_yes' : 'manual_no',
+                                    countTimeDecidedBy: adminName,
+                                    countTimeDecidedAt: Date.now(),
+                                  } as any : a));
+                                  toast.success(newCounted ? 'Tiempo marcado como contabilizable' : 'Tiempo marcado como NO contabilizable');
+                                } catch (e) {
+                                  console.error('Error updating time counted:', e);
+                                  toast.error('No se pudo actualizar la contabilización');
+                                }
+                              }}
+                              className={`px-3 py-1 rounded-lg text-xs font-bold transition ${detail.timeCounted ? 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}
+                            >
+                              {detail.timeCounted ? '✓ Contabilizar' : '✗ No contabilizar'}
+                            </button>
+                          ) : (
+                            <span className="text-xs text-emerald-600 font-bold">✓ Manual</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Consultas sin registro de ingreso */}
+          {doctorStats.noCheckInList.length > 0 && (
+            <div className="bg-white rounded-3xl border border-amber-200 shadow-sm overflow-hidden">
+              <div className="p-4 border-b bg-amber-50">
+                <h4 className="text-sm font-bold text-amber-800 uppercase tracking-widest flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4" /> Consultas sin registro de ingreso ({doctorStats.noCheckInList.length})
+                </h4>
+                <p className="text-xs text-amber-700 mt-1">Citas donde recepción no marcó "Paciente Ingresó". No tienen tiempo registrado.</p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-amber-50">
+                    <tr className="text-left text-amber-800 text-xs uppercase tracking-widest">
+                      <th className="p-3 font-bold">Paciente</th>
+                      <th className="p-3 font-bold text-center">Fecha</th>
+                      <th className="p-3 font-bold text-center">Estado</th>
+                      <th className="p-3 font-bold text-center">Doctor</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-amber-100">
+                    {doctorStats.noCheckInList.map((item, idx) => (
+                      <tr key={idx} className="hover:bg-amber-50/50">
+                        <td className="p-3 font-semibold text-slate-800">{item.patientName}</td>
+                        <td className="p-3 text-center text-slate-600">{item.date}</td>
+                        <td className="p-3 text-center">
+                          <span className="px-2 py-1 bg-slate-100 text-slate-600 rounded-full text-xs font-bold">{item.status}</span>
+                        </td>
+                        <td className="p-3 text-center text-slate-600">{item.doctorName}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
@@ -3589,59 +5263,198 @@ export const ReportsDashboard: React.FC = () => {
 
       {activeTab === 'pharmacy' && (
         <div className="space-y-6">
-          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-            <div>
-              <h3 className="text-2xl font-bold text-slate-800 flex items-center gap-2"><FileSpreadsheet className="w-5 h-5 text-emerald-500" /> Reporte Farmacia</h3>
+          <div className="space-y-4">
+            <div className="min-w-0">
+              <h3 className="text-2xl font-bold text-slate-800 flex items-center gap-2"><Pill className="w-5 h-5 text-emerald-500" /> Reporte Farmacia</h3>
               <p className="text-base text-slate-500">¿Cuántas recetas se pueden surtir al 100% con el inventario actual?</p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
               <select
-                value={pharmacyPathologyFilter}
-                onChange={e => setPharmacyPathologyFilter(e.target.value)}
-                className="px-3 py-2 text-base font-bold rounded-xl bg-slate-100 text-slate-600 border border-slate-200 outline-none"
+                value={pharmacyGroupFilter}
+                onChange={e => {
+                  setPharmacyGroupFilter(e.target.value as 'all' | 'target' | 'general');
+                  setPharmacySpecialtyFilter('all');
+                }}
+                aria-label="Filtrar farmacia por grupo de especialidades"
+                className="min-w-0 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-bold text-slate-700 outline-none"
               >
-                <option value="all">Todas las patologías</option>
-                {availablePathologies.map(p => (
-                  <option key={p.name} value={p.name}>{p.name} ({p.count})</option>
+                <option value="all">Todos los grupos ({formatNumber(specialtyReports.all.total)})</option>
+                <option value="target">Especialidades objetivo ({formatNumber(specialtyReports.target.total)})</option>
+                <option value="general">Neurología general ({formatNumber(specialtyReports.general.total)})</option>
+              </select>
+              <select
+                value={pharmacySpecialtyFilter}
+                onChange={e => setPharmacySpecialtyFilter(e.target.value)}
+                aria-label="Filtrar farmacia por especialidad"
+                className="min-w-0 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-bold text-slate-700 outline-none"
+              >
+                <option value="all">Todas las especialidades</option>
+                {availablePharmacySpecialties.map(item => (
+                  <option key={item.name} value={item.name}>{item.name} ({item.count})</option>
                 ))}
               </select>
-              {/* Excel de ventas deshabilitado temporalmente — descomentar cuando se requiera */}
-              {/* <label className="px-4 py-2 text-base font-bold rounded-xl bg-emerald-600 text-white flex items-center gap-2 cursor-pointer">
-                <UploadCloud className="w-4 h-4" /> {uploadingPharmacy ? 'Subiendo...' : 'Subir Excel'}
-                <input type="file" accept=".xlsx,.xls" className="hidden" onChange={handleUploadPharmacyReport} disabled={uploadingPharmacy} />
-              </label> */}
             </div>
           </div>
 
-          {/* KPIs principales */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+          {/* KPI PRINCIPAL: % Recetas Surtibles con código de colores */}
+          {(() => {
+            const surtiblesPct = pharmacyFillRate.totalRecipes > 0 ? (pharmacyFillRate.buckets['100%'] / pharmacyFillRate.totalRecipes) * 100 : null;
+            const fillPct = pharmacyFillRate.averageRate * 100;
+            return (
+              <div className={`rounded-3xl border-2 p-6 shadow-sm ${reportToneClasses(rateTone(surtiblesPct, 80, 50)).bg}`}>
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                  <div>
+                    <p className={`text-sm font-bold uppercase tracking-widest ${reportToneClasses(rateTone(surtiblesPct, 80, 50)).label}`}>% de Recetas Surtibles</p>
+                    <h3 className={`text-5xl font-bold mt-2 ${reportToneClasses(rateTone(surtiblesPct, 80, 50)).value}`}>
+                      {surtiblesPct === null ? '—' : `${surtiblesPct.toFixed(1)}%`}
+                    </h3>
+                    <p className="text-sm text-slate-700 mt-1 font-bold">
+                      {pharmacyFillRate.buckets['100%']} de {pharmacyFillRate.totalRecipes} recetas surtibles al 100%
+                    </p>
+                    <p className="mt-1 text-xs text-slate-600">Los medicamentos externos cuentan como no surtibles.</p>
+                  </div>
+                  <div className="flex flex-col items-start sm:items-end gap-1">
+                    <p className="text-xs font-bold text-slate-500 uppercase">Fill rate promedio por receta</p>
+                    <p className={`text-2xl font-bold ${reportToneClasses(rateTone(fillPct, 80, 50)).value}`}>{fillPct.toFixed(1)}%</p>
+                    <p className="text-xs text-slate-500">🟢 ≥80% · 🟡 50-79% · 🔴 &lt;50%</p>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* % Pacientes con receta — Nueva vs Reconsulta con colores */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {([
+              { title: 'Pacientes con receta · Primera consulta', data: prescriptionCoverageByType.new },
+              { title: 'Pacientes con receta · Reconsulta', data: prescriptionCoverageByType.revisit },
+            ]).map(item => {
+              const tone = reportToneClasses(item.data.total ? rateTone(item.data.rate, 80, 50) : 'neutral');
+              return (
+                <div key={item.title} className={`rounded-2xl border-2 p-5 ${tone.bg}`}>
+                  <p className={`text-sm font-bold uppercase tracking-wide ${tone.label}`}>{item.title}</p>
+                  <div className="mt-2 flex items-end justify-between gap-3">
+                    <p className={`text-3xl font-bold ${tone.value}`}>{item.data.total ? `${item.data.rate.toFixed(1)}%` : '—'}</p>
+                    <p className="text-sm text-slate-600">{item.data.withPrescription} de {item.data.total} consultas cerradas</p>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600">🟢 ≥80% · 🟡 50-79% · 🔴 &lt;50%</p>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* KPIs secundarios */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5">
               <p className="text-base font-bold text-slate-400 uppercase tracking-widest">Medicamentos Únicos</p>
               <h3 className="text-3xl font-bold text-slate-800 mt-2">{formatNumber(pharmacyFillRate.uniqueMedicinesPrescribed)}</h3>
-              <p className="text-sm text-slate-400 mt-1">Distintos recetados en el período (incluso si salen 30 veces)</p>
+              <p className="text-sm text-slate-400 mt-1">Distintos recetados en el período</p>
             </div>
             <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5">
               <p className="text-base font-bold text-slate-400 uppercase tracking-widest">Recetas Totales</p>
               <h3 className="text-3xl font-bold text-slate-800 mt-2">{formatNumber(pharmacyFillRate.totalRecipes)}</h3>
-              <p className="text-sm text-slate-400 mt-1">Consultas con prescripción</p>
+              <p className="text-sm text-slate-400 mt-1">Consultas cerradas con prescripción</p>
             </div>
             <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-5">
               <p className="text-base font-bold text-slate-400 uppercase tracking-widest">Items Recetados</p>
               <h3 className="text-3xl font-bold text-slate-800 mt-2">{formatNumber(pharmacyFillRate.totalItemsPrescribed)}</h3>
               <p className="text-sm text-slate-400 mt-1">Suma total de unidades recetadas</p>
             </div>
-            <div className="bg-white rounded-3xl border-2 border-emerald-200 shadow-sm p-5 bg-gradient-to-br from-emerald-50 to-white">
-              <p className="text-base font-bold text-emerald-700 uppercase tracking-widest">% Recetas 100% Surtibles</p>
-              <h3 className="text-3xl font-bold text-emerald-700 mt-2">
-                {pharmacyFillRate.totalRecipes > 0
-                  ? ((pharmacyFillRate.buckets['100%'] / pharmacyFillRate.totalRecipes) * 100).toFixed(1)
-                  : '0.0'}%
-              </h3>
-              <p className="text-sm text-slate-700 mt-1 font-bold">
-                {pharmacyFillRate.buckets['100%']} de {pharmacyFillRate.totalRecipes} recetas
-              </p>
-            </div>
           </div>
+
+          <section className="bg-white rounded-3xl border border-amber-200 shadow-sm overflow-hidden" aria-label="Medicamentos faltantes para completar recetas en farmacia">
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-amber-200 bg-amber-50 p-5">
+              <div>
+                <h3 className="flex items-center gap-2 text-lg font-bold text-amber-900">
+                  <AlertTriangle className="w-5 h-5 text-amber-600" />
+                  Medicamentos que faltaron para completar recetas
+                </h3>
+                <p className="mt-1 text-sm text-amber-700">
+                  Items recetados sin stock suficiente o marcados como externos, según los filtros de Farmacia.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPharmacyMissingMedicines(value => !value)}
+                aria-expanded={showPharmacyMissingMedicines}
+                aria-controls="pharmacy-missing-medicines-panel"
+                aria-label={showPharmacyMissingMedicines ? 'Ocultar medicamentos faltantes' : 'Mostrar medicamentos faltantes'}
+                className="rounded-lg border border-amber-200 bg-white p-2 text-amber-700 hover:bg-amber-100"
+              >
+                <ChevronDown className={`h-5 w-5 transition-transform ${showPharmacyMissingMedicines ? 'rotate-180' : ''}`} />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 px-5 py-3 text-sm">
+              <span className="font-semibold text-slate-600">
+                Mostrando: {pharmacyGroupFilter === 'all' ? 'Todos los grupos' : pharmacyGroupFilter === 'target' ? 'Especialidades objetivo' : 'Neurología general'}
+                {' · '}
+                {pharmacySpecialtyFilter === 'all' ? 'Todas las especialidades' : pharmacySpecialtyFilter}
+              </span>
+              <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-800">
+                {pharmacyFillRate.missingMedicines.length} {pharmacyFillRate.missingMedicines.length === 1 ? 'medicamento' : 'medicamentos'}
+              </span>
+            </div>
+            {showPharmacyMissingMedicines && (
+              <div id="pharmacy-missing-medicines-panel">
+                {inventoryLoadStatus !== 'loaded' ? (
+                  <div className="p-8 text-center text-sm font-semibold text-amber-800">
+                    {inventoryLoadStatus === 'loading' ? 'Cargando inventario para calcular faltantes…' : 'No se pudo cargar el inventario.'}
+                  </div>
+                ) : pharmacyFillRate.missingMedicines.length === 0 ? (
+                  <div className="p-8 text-center">
+                    <CheckCircle2 className="mx-auto mb-2 h-8 w-8 text-emerald-500" />
+                    <p className="text-emerald-600 font-bold text-lg">Todos los medicamentos recetados tienen stock suficiente</p>
+                    <p className="text-sm text-slate-500 mt-1">No hay faltantes para los filtros seleccionados en el período.</p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="bg-amber-50">
+                        <tr className="text-left text-amber-800 text-xs uppercase tracking-widest">
+                          <th className="p-3 font-bold">Medicamento</th>
+                          <th className="p-3 font-bold text-center">Veces recetado</th>
+                          {showPharmacyMissingStockColumn && <th className="p-3 font-bold text-center">Stock actual</th>}
+                          <th className="p-3 font-bold text-center">Motivo</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-amber-100">
+                        {pharmacyFillRate.missingMedicines.map((med, idx) => (
+                          <tr key={`${med.name}-${idx}`} className="hover:bg-amber-50/50">
+                            <td className="p-3">
+                              <div className="flex items-center gap-2">
+                                {med.isExternal && <span className="px-2 py-0.5 bg-amber-100 text-amber-700 text-[10px] font-bold rounded-full uppercase">Externo</span>}
+                                <span className="font-semibold text-slate-800">{med.name}</span>
+                              </div>
+                            </td>
+                            <td className="p-3 text-center font-bold text-slate-700">{med.timesPrescribed}</td>
+                            {showPharmacyMissingStockColumn && (
+                              <td className="p-3 text-center">
+                                {!med.isExternal && (
+                                  <span className={`font-bold ${med.currentStock <= 0 ? 'text-red-600' : 'text-amber-600'}`}>
+                                    {med.currentStock}
+                                  </span>
+                                )}
+                              </td>
+                            )}
+                            <td className="p-3 text-center">
+                              <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                                med.reason === 'externo' ? 'bg-amber-100 text-amber-800' :
+                                med.reason === 'sin_stock' ? 'bg-red-100 text-red-800' :
+                                'bg-orange-100 text-orange-800'
+                              }`}>
+                                {med.reason === 'externo' ? 'Externo — comprar fuera' :
+                                 med.reason === 'sin_stock' ? 'Sin stock' : 'Stock insuficiente'}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
 
           {/* Tendencia semanal de fill rate */}
           {weeklyFillRate.length > 0 && (
@@ -3686,10 +5499,9 @@ export const ReportsDashboard: React.FC = () => {
                     />
                     <Bar dataKey="completePct" radius={[6, 6, 0, 0]} name="completePct">
                       {weeklyFillRate.map((w, idx) => {
-                        const pct = Math.round(w.completeRate * 100);
-                        return (
-                          <Cell key={idx} fill={pct >= 80 ? '#10b981' : pct >= 50 ? '#f59e0b' : '#ef4444'} />
-                        );
+                        const pct = w.completeRate * 100;
+                        const color = pct >= 80 ? '#10b981' : pct >= 50 ? '#f59e0b' : '#ef4444';
+                        return <Cell key={idx} fill={color} />;
                       })}
                     </Bar>
                   </BarChart>
@@ -3712,13 +5524,10 @@ export const ReportsDashboard: React.FC = () => {
                         <th className="p-3 font-bold text-center">Completas</th>
                         <th className="p-3 font-bold text-center">% Completas</th>
                         <th className="p-3 font-bold text-center">Fill Rate Prom.</th>
-                        <th className="p-3 font-bold text-center">Tendencia</th>
                       </tr>
                     </thead>
                     <tbody>
                       {weeklyFillRate.map((w, idx) => {
-                        const prev = idx > 0 ? weeklyFillRate[idx - 1] : null;
-                        const trend = prev ? w.completeRate - prev.completeRate : 0;
                         return (
                           <tr key={w.weekKey} className="border-t border-slate-100 hover:bg-slate-50">
                             <td className="p-3 font-medium text-slate-700">{w.weekKey}</td>
@@ -3730,13 +5539,6 @@ export const ReportsDashboard: React.FC = () => {
                               </span>
                             </td>
                             <td className="p-3 text-center text-slate-600">{(w.averageRate * 100).toFixed(1)}%</td>
-                            <td className="p-3 text-center">
-                              {prev ? (
-                                <span className={`text-sm font-bold ${trend > 0 ? 'text-emerald-600' : trend < 0 ? 'text-rose-600' : 'text-slate-400'}`}>
-                                  {trend > 0 ? '▲' : trend < 0 ? '▼' : '▬'} {Math.abs(trend * 100).toFixed(1)}%
-                                </span>
-                              ) : <span className="text-slate-300">—</span>}
-                            </td>
                           </tr>
                         );
                       })}
@@ -3758,7 +5560,7 @@ export const ReportsDashboard: React.FC = () => {
                 De cada 100 recetas, cuántas se pueden surtir al X% desde el inventario actual.
                 {pharmacyFillRate.totalRecipes > 0 && (
                   <span className="ml-1 text-slate-700 font-bold">
-                    Fill rate promedio: {(pharmacyFillRate.averageRate * 100).toFixed(1)}%
+                    Fill rate promedio por receta: {(pharmacyFillRate.averageRate * 100).toFixed(1)}%
                   </span>
                 )}
               </p>
@@ -3766,10 +5568,10 @@ export const ReportsDashboard: React.FC = () => {
             <div className="p-5 space-y-3">
               {([
                 { bucket: '100%' as const, label: 'Surtibles al 100%', color: 'bg-emerald-500', textColor: 'text-emerald-700' },
-                { bucket: '75-99%' as const, label: 'Surtibles al 75-99%', color: 'bg-lime-500', textColor: 'text-lime-700' },
+                { bucket: '75-99%' as const, label: 'Surtibles al 75-99%', color: 'bg-amber-500', textColor: 'text-amber-800' },
                 { bucket: '50-74%' as const, label: 'Surtibles al 50-74%', color: 'bg-amber-500', textColor: 'text-amber-700' },
-                { bucket: '25-49%' as const, label: 'Surtibles al 25-49%', color: 'bg-orange-500', textColor: 'text-orange-700' },
-                { bucket: '0-24%' as const, label: 'Surtibles al 0-24%', color: 'bg-rose-500', textColor: 'text-rose-700' },
+                { bucket: '25-49%' as const, label: 'Surtibles al 25-49%', color: 'bg-red-500', textColor: 'text-red-800' },
+                { bucket: '0-24%' as const, label: 'Surtibles al 0-24%', color: 'bg-red-500', textColor: 'text-red-800' },
               ]).map(({ bucket, label, color, textColor }) => {
                 const count = pharmacyFillRate.buckets[bucket];
                 const pct = pharmacyFillRate.totalRecipes > 0 ? (count / pharmacyFillRate.totalRecipes) * 100 : 0;
@@ -3813,14 +5615,13 @@ export const ReportsDashboard: React.FC = () => {
                     <th className="p-3 font-bold">Medicamento</th>
                     <th className="p-3 font-bold text-center"># Recetas</th>
                     <th className="p-3 font-bold text-center">Origen</th>
-                    <th className="p-3 font-bold text-center">Stock Actual</th>
                     <th className="p-3 font-bold text-center">Estado</th>
                   </tr>
                 </thead>
                 <tbody>
                   {pharmacyFillRate.topPrescribed.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="p-6 text-center text-slate-400 italic">
+                      <td colSpan={4} className="p-6 text-center text-slate-400 italic">
                         No hay recetas en el período
                       </td>
                     </tr>
@@ -3836,9 +5637,6 @@ export const ReportsDashboard: React.FC = () => {
                           <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${med.isExternal ? 'bg-amber-100 text-amber-700' : 'bg-emerald-100 text-emerald-700'}`}>
                             {med.isExternal ? 'EXTERNO' : 'INTERNO'}
                           </span>
-                        </td>
-                        <td className="p-3 text-center text-slate-800 font-mono font-bold">
-                          {med.currentStock}
                         </td>
                         <td className="p-3 text-center">
                           {med.isExternal ? (
@@ -4085,6 +5883,162 @@ export const ReportsDashboard: React.FC = () => {
         </div>
       )}
 
+      {showTargetReferralsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm" onClick={() => setShowTargetReferralsModal(false)}>
+          <div role="dialog" aria-modal="true" aria-label="Especialidades receptoras" className="bg-white rounded-2xl shadow-xl w-full max-w-xl overflow-hidden" onClick={e => e.stopPropagation()}>
+            <div className="p-5 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-slate-800">Especialidades receptoras</h3>
+                <p className="text-sm text-slate-500">Referencias emitidas en {selectedSpecialtyLabel.toLowerCase()} durante el periodo seleccionado.</p>
+              </div>
+              <button type="button" aria-label="Cerrar" onClick={() => setShowTargetReferralsModal(false)} className="p-2 rounded-lg hover:bg-slate-100 text-slate-500"><X className="w-5 h-5" /></button>
+            </div>
+            <div className="p-5 max-h-[60vh] overflow-y-auto">
+              {selectedSpecialtySummary.recipients.length ? (
+                <ul className="divide-y divide-slate-100">
+                  {selectedSpecialtySummary.recipients.map(item => <li key={item.specialty} className="py-3 flex items-center justify-between gap-4"><span className="font-semibold text-slate-700">{item.specialty}</span><span className="rounded-full bg-pink-100 px-3 py-1 text-sm font-bold text-pink-800">{item.count}</span></li>)}
+                </ul>
+              ) : <p className="text-center text-slate-500 py-8">No hay referencias a especialidades en este periodo.</p>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showTargetSpecialtiesModal && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4" onClick={() => setShowTargetSpecialtiesModal(false)}>
+          <div role="dialog" aria-modal="true" aria-label="Detalle de especialidades objetivo" className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl" onClick={event => event.stopPropagation()}>
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-5 py-4">
+              <div>
+                <h3 className="text-xl font-bold text-slate-900">Especialidades objetivo</h3>
+                <p className="mt-1 text-sm text-slate-600">
+                  Desglose de consultas finalizadas del periodo: {periodLabel}.
+                  {reportOriginFilter !== 'all' && ' El filtro de origen aplica al real; las metas se mantienen globales.'}
+                </p>
+              </div>
+              <button type="button" aria-label="Cerrar detalle de especialidades objetivo" onClick={() => setShowTargetSpecialtiesModal(false)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+            </div>
+            <div className="overflow-auto">
+              <table className="w-full min-w-[900px] text-left text-sm">
+                <thead className="sticky top-0 bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="p-4" rowSpan={2}>Especialidad</th>
+                    <th className="p-4 text-center border-l border-slate-200" colSpan={2}>Primera consulta</th>
+                    <th className="p-4 text-center border-l border-slate-200" colSpan={2}>Reconsulta</th>
+                    <th className="p-4 text-center border-l border-slate-200" colSpan={2}>Total</th>
+                    <th className="p-4 text-right border-l border-slate-200" rowSpan={2}>Con receta</th>
+                  </tr>
+                  <tr>
+                    <th className="p-3 text-right border-l border-slate-200">Real</th>
+                    <th className="p-3 text-right">Meta</th>
+                    <th className="p-3 text-right border-l border-slate-200">Real</th>
+                    <th className="p-3 text-right">Meta</th>
+                    <th className="p-3 text-right border-l border-slate-200">Real</th>
+                    <th className="p-3 text-right">Meta / logro</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {targetGoalRows.map(item => {
+                    const goalTotal = item.goalFirst + item.goalRevisit;
+                    const tone = goalTone(item.total, goalTotal);
+                    return (
+                      <tr key={item.specialty} className="hover:bg-slate-50">
+                        <td className="p-4 font-semibold text-slate-800">{item.specialty}</td>
+                        <td className="p-4 text-right font-bold text-emerald-800">{formatNumber(item.newCount)}</td>
+                        <td className="p-4 text-right text-slate-600">{item.goalFirst > 0 ? formatNumber(item.goalFirst) : <span className="text-slate-400">Sin meta</span>}</td>
+                        <td className="p-4 text-right font-bold text-emerald-800">{formatNumber(item.revisitCount)}</td>
+                        <td className="p-4 text-right text-slate-600">{item.goalRevisit > 0 ? formatNumber(item.goalRevisit) : <span className="text-slate-400">Sin meta</span>}</td>
+                        <td className="p-4 text-right font-bold text-slate-900">{formatNumber(item.total)}</td>
+                        <td className={`p-4 text-right font-semibold ${goalTotal > 0 ? reportToneClasses(tone).value : 'text-slate-400'}`}>
+                          {goalTotal > 0
+                            ? `${formatNumber(goalTotal)} · ${((item.total / goalTotal) * 100).toFixed(1)}%`
+                            : 'Sin meta'}
+                        </td>
+                        <td className="p-4 text-right text-slate-700">{formatNumber(item.withPrescription)}</td>
+                      </tr>
+                    );
+                  })}
+                  {targetGoalRows.length === 0 && (
+                    <tr><td colSpan={8} className="p-8 text-center text-slate-500">No hay consultas de especialidades objetivo finalizadas en este periodo.</td></tr>
+                  )}
+                </tbody>
+                {targetGoalRows.length > 0 && (
+                  <tfoot className="border-t-2 border-slate-200 bg-slate-50 font-bold text-slate-800">
+                    <tr>
+                      <td className="p-4">Total</td>
+                      <td className="p-4 text-right">{formatNumber(targetGoalRows.reduce((sum, item) => sum + item.newCount, 0))}</td>
+                      <td className="p-4 text-right">{targetGoalTotals.goalFirst > 0 ? formatNumber(targetGoalTotals.goalFirst) : 'Sin meta'}</td>
+                      <td className="p-4 text-right">{formatNumber(targetGoalRows.reduce((sum, item) => sum + item.revisitCount, 0))}</td>
+                      <td className="p-4 text-right">{targetGoalTotals.goalRevisit > 0 ? formatNumber(targetGoalTotals.goalRevisit) : 'Sin meta'}</td>
+                      <td className="p-4 text-right">{formatNumber(targetGoalRows.reduce((sum, item) => sum + item.total, 0))}</td>
+                      <td className="p-4 text-right">
+                        {targetGoalTotals.total > 0
+                          ? `${formatNumber(targetGoalTotals.total)} · ${((targetGoalRows.reduce((sum, item) => sum + item.total, 0) / targetGoalTotals.total) * 100).toFixed(1)}%`
+                          : 'Sin meta'}
+                      </td>
+                      <td className="p-4 text-right">{formatNumber(targetGoalRows.reduce((sum, item) => sum + item.withPrescription, 0))}</td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
+            <div className="flex justify-end border-t border-slate-200 p-4">
+              <button type="button" onClick={() => setShowTargetSpecialtiesModal(false)} className="rounded-xl bg-slate-900 px-5 py-2.5 font-bold text-white hover:bg-slate-800">Cerrar</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showTargetFillRateModal && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4" onClick={() => setShowTargetFillRateModal(false)}>
+          <div role="dialog" aria-modal="true" aria-label="Recetas completas por especialidad objetivo" className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl" onClick={event => event.stopPropagation()}>
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-5 py-4">
+              <div>
+                <h3 className="text-xl font-bold text-slate-900">% de recetas completas por especialidad objetivo</h3>
+                <p className="mt-1 text-sm text-slate-600">Recetas surtibles al 100% con el inventario actual, del periodo {periodLabel}.</p>
+              </div>
+              <button type="button" aria-label="Cerrar recetas completas por especialidad objetivo" onClick={() => setShowTargetFillRateModal(false)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+            </div>
+            <div className="overflow-auto">
+              <table className="w-full min-w-[760px] text-left text-sm">
+                <thead className="sticky top-0 bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="p-4">Especialidad</th>
+                    <th className="p-4 text-right">Recetas totales</th>
+                    <th className="p-4 text-right">Completas al 100%</th>
+                    <th className="p-4 text-right">% completas</th>
+                    <th className="p-4 text-right">Medicamentos faltantes</th>
+                    <th className="p-4 text-right">Recetas incompletas</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {targetFillRateRows.map(item => (
+                    <tr key={item.specialty} className="hover:bg-slate-50">
+                      <td className="p-4 font-semibold text-slate-800">{item.specialty}</td>
+                      <td className="p-4 text-right font-bold text-slate-800">{formatNumber(item.totalRecipes)}</td>
+                      <td className="p-4 text-right font-bold text-emerald-800">{formatNumber(item.complete)}</td>
+                      <td className="p-4 text-right">
+                        <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${reportToneClasses(rateTone(item.totalRecipes ? item.completeRate : null, 80, 50)).badge}`}>
+                          {item.totalRecipes ? `${item.completeRate.toFixed(1)}%` : '—'}
+                        </span>
+                      </td>
+                      <td className="p-4 text-right text-amber-800">{formatNumber(item.missing)}</td>
+                      <td className="p-4 text-right text-rose-800">{formatNumber(item.incomplete)}</td>
+                    </tr>
+                  ))}
+                  {targetFillRateRows.length === 0 && (
+                    <tr><td colSpan={6} className="p-8 text-center text-slate-500">No hay recetas de especialidades objetivo en este periodo.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex items-center justify-between gap-3 border-t border-slate-200 p-4">
+              <p className="text-xs text-slate-500">Informativo: estas métricas no llevan meta configurada.</p>
+              <button type="button" onClick={() => setShowTargetFillRateModal(false)} className="rounded-xl bg-slate-900 px-5 py-2.5 font-bold text-white hover:bg-slate-800">Cerrar</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal Citas sin Expediente */}
       {showMissingModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
@@ -4219,6 +6173,18 @@ export const ReportsDashboard: React.FC = () => {
               </button>
             </div>
 
+            <div className="p-5 border-b border-slate-100 bg-white">
+              <h4 className="text-sm font-bold uppercase tracking-wide text-slate-500 mb-3">Pendientes por médico</h4>
+              {unfinishedByDoctor.length ? (
+                <div className="flex flex-wrap gap-2">
+                  {unfinishedByDoctor.map(item => (
+                    <span key={item.doctorName} className="inline-flex items-center gap-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-sm text-amber-900">
+                      <strong>{item.doctorName}</strong><span>{item.count} {item.count === 1 ? 'consulta' : 'consultas'}</span>
+                    </span>
+                  ))}
+                </div>
+              ) : <p className="text-sm text-slate-500">No hay pendientes por médico.</p>}
+            </div>
             <div className="p-0 overflow-y-auto bg-slate-50">
               <table className="w-full text-left text-base">
                 <thead className="bg-white sticky top-0 border-b border-slate-200">
@@ -4227,6 +6193,7 @@ export const ReportsDashboard: React.FC = () => {
                     <th className="p-4 text-sm text-slate-500 uppercase font-bold tracking-widest">Paciente</th>
                     <th className="p-4 text-sm text-slate-500 uppercase font-bold tracking-widest">Médico</th>
                     <th className="p-4 text-sm text-slate-500 uppercase font-bold tracking-widest">Especialidad</th>
+                    <th className="p-4 text-sm text-slate-500 uppercase font-bold tracking-widest">Tipo</th>
                     <th className="p-4 text-sm text-slate-500 uppercase font-bold tracking-widest">Estatus</th>
                   </tr>
                 </thead>
@@ -4237,16 +6204,17 @@ export const ReportsDashboard: React.FC = () => {
                       <td className="p-4 text-slate-800 font-bold">{c.patientName}</td>
                       <td className="p-4 text-slate-600">{c.doctorName || '—'}</td>
                       <td className="p-4 text-slate-600">{c.doctorSpecialty || '—'}</td>
+                      <td className="p-4 text-slate-600">{c.consultationType || '—'}</td>
                       <td className="p-4">
                         <span className="inline-flex px-2 py-0.5 rounded-md text-sm font-bold bg-amber-100 text-amber-700">
-                          {c.status}
+                          {CONSULTATION_STATUS_LABELS[c.status] || c.status}
                         </span>
                       </td>
                     </tr>
                   ))}
                   {unfinishedConsultationsList.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="p-8 text-center text-slate-500">No hay consultas sin finalizar.</td>
+                      <td colSpan={6} className="p-8 text-center text-slate-500">No hay consultas sin finalizar.</td>
                     </tr>
                   )}
                 </tbody>
@@ -4278,6 +6246,18 @@ export const ReportsDashboard: React.FC = () => {
               </button>
             </div>
 
+            <div className="p-5 border-b border-slate-100 bg-white">
+              <h4 className="text-sm font-bold uppercase tracking-wide text-slate-500 mb-3">Consultas sin receta por médico</h4>
+              {noPrescriptionByDoctor.length ? (
+                <div className="flex flex-wrap gap-2">
+                  {noPrescriptionByDoctor.map(item => (
+                    <span key={item.doctorName} className="inline-flex items-center gap-2 rounded-lg bg-indigo-50 border border-indigo-200 px-3 py-2 text-sm text-indigo-900">
+                      <strong>{item.doctorName}</strong><span>{item.count} {item.count === 1 ? 'consulta' : 'consultas'}</span>
+                    </span>
+                  ))}
+                </div>
+              ) : <p className="text-sm text-slate-500">No hay consultas sin receta por médico.</p>}
+            </div>
             <div className="p-0 overflow-y-auto bg-slate-50 grid grid-cols-1 lg:grid-cols-3">
               <div className="lg:col-span-1 border-r border-slate-200 bg-white">
                 <h4 className="p-4 font-bold text-slate-800 border-b border-slate-100">Resumen de Motivos</h4>

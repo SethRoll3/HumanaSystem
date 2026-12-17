@@ -38,7 +38,11 @@ export const AvailabilityView: React.FC<AvailabilityViewProps> = ({ currentUser,
       setLoading(true);
       try {
         const [scheduleList, appointmentList] = await Promise.all([
-          doctorScheduleService.getSchedulesByDoctor(selectedDoctorId),
+          doctorScheduleService.getEffectiveSchedulesByDoctorAndDateRange(
+            selectedDoctorId,
+            startOfMonth(monthDate),
+            endOfMonth(monthDate)
+          ),
           appointmentService.getAppointmentsByRange(startOfMonth(monthDate), endOfMonth(monthDate))
         ]);
         const doctorAppointments = appointmentList.filter(a => a.doctorId === selectedDoctorId);
@@ -59,30 +63,9 @@ export const AvailabilityView: React.FC<AvailabilityViewProps> = ({ currentUser,
     return map;
   }, [schedules]);
 
-  const currentDoctor = useMemo(() => doctors.find(d => d.uid === selectedDoctorId), [doctors, selectedDoctorId]);
-
   const getScheduleForDate = (date: Date): DoctorDaySchedule | null => {
     const key = toDateKey(date);
-    if (scheduleByDate[key]) return scheduleByDate[key];
-    
-    if (currentDoctor?.weeklySchedule) {
-      const dayOfWeek = date.getDay();
-      const rule = currentDoctor.weeklySchedule[dayOfWeek];
-      if (rule) {
-        return {
-          id: `weekly-${key}`,
-          doctorId: selectedDoctorId,
-          doctorName: currentDoctor.name,
-          date: key,
-          mode: rule.mode,
-          startTime: rule.startTime,
-          endTime: rule.endTime,
-          createdAt: new Date(),
-          createdBy: 'system'
-        };
-      }
-    }
-    return null;
+    return scheduleByDate[key] || null;
   };
 
   const appointmentsByDate = useMemo(() => {
@@ -118,7 +101,7 @@ export const AvailabilityView: React.FC<AvailabilityViewProps> = ({ currentUser,
       }
     }
     return map;
-  }, [scheduleByDate, appointmentsByDate, currentDoctor, monthDate]);
+  }, [scheduleByDate, appointmentsByDate, monthDate]);
 
   const selectedDateKey = toDateKey(selectedDate);
   const selectedSchedule = getScheduleForDate(selectedDate);

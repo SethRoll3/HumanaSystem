@@ -8,6 +8,7 @@ import { EditConsultationModal } from './EditConsultationModal';
 import { SpecialtyFormDefinition } from '../Wizard/SpecialtyForms/types';
 import { specialtyFormsService } from '../../services/specialtyFormsService';
 import { translateSpecialtyLabel } from '../../utils/specialtyTranslation';
+import { StudyResultsList } from '../Patients/StudyResultsList';
 
 interface ConsultationDetailProps {
     consultation: Consultation;
@@ -725,6 +726,15 @@ export const ConsultationDetail: React.FC<ConsultationDetailProps> = ({
                              </div>
                         )}
                     </div>
+
+                    {(consultation.resonanceOrders?.length || consultation.eegOrders?.length || consultation.studyResults?.length) ? (
+                        <div className="mt-6">
+                            <h4 className="mb-3 flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-slate-500">
+                                <FlaskConical className="h-4 w-4" /> Resultados de resonancia y EEG
+                            </h4>
+                            <StudyResultsList consultations={[consultation]} />
+                        </div>
+                    ) : null}
                 </div>
             )}
 

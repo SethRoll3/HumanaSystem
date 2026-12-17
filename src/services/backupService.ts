@@ -25,12 +25,14 @@ const COLLECTIONS = [
     'system_counters',
     'audit_logs',
     'quality_reviews',
-    'pharmacy_sales_reports'
+    'pharmacy_sales_reports',
+    'diagnostic_sales_reports'
 ];
 
 // Colecciones con subcollections que necesitan manejo especial
 const SUBCOLLECTION_MAP: Record<string, string[]> = {
-    'pharmacy_sales_reports': ['rows']
+    'pharmacy_sales_reports': ['rows'],
+    'diagnostic_sales_reports': ['rows']
 };
 
 // Helper: Serializar Timestamps recursivamente (profundidad completa)
@@ -90,6 +92,8 @@ export const generateSystemBackup = async (userEmail: string): Promise<Blob> => 
             backupData.data[colName] = snapshot.docs.map(d => {
                 const data = d.data() as any;
                 const safeData: any = { _id: d.id, ...serializeTimestamps(data) };
+                // Never copy legacy administrator authorization codes into downloaded backups.
+                if (colName === 'users') delete safeData.authorizationCode;
                 return safeData;
             });
 
@@ -605,6 +609,25 @@ export const generateReadableExcelReport = async (userEmail: string) => {
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(psrData), "Ventas Farmacia");
 
         // ====================================
+        // 20. REPORTES VENTAS DE EXÁMENES DIAGNÓSTICOS
+        // ====================================
+        const dsrSnap = await getDocs(collection(db, 'diagnostic_sales_reports'));
+        const dsrData = dsrSnap.docs.map(d => {
+            const r = d.data() as any;
+            return {
+                "ID": d.id,
+                "Archivo": r.fileName || '',
+                "Subido Por": r.uploadedBy || '',
+                "Subido": fmtDate(r.uploadedAt),
+                "No. Filas": r.rowCount ?? '',
+                "Total Ventas (Q)": r.totalRevenue ?? '',
+                "Fecha Inicio": r.dateStart ? fmtDate(r.dateStart) : '',
+                "Fecha Fin": r.dateEnd ? fmtDate(r.dateEnd) : '',
+            };
+        });
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(dsrData), "Ventas Diagnósticos");
+
+        // ====================================
         // 18. INVENTARIO ARCHIVOS (Storage)
         // ====================================
         const fileList: any[] = [];
@@ -710,6 +733,7 @@ export const restoreSystemBackup = async (file: File, userEmail: string) => {
                                 const docId = record._id;
                                 const docData = { ...record };
                                 delete docData._id;
+                                if (colName === 'users') delete docData.authorizationCode;
                                 const restored = deserializeTimestamps(docData);
                                 const docRef = doc(db, colName, docId);
                                 batch.set(docRef, restored);
@@ -786,7 +810,13 @@ export const saveBackupSettings = async (settings: any, userEmail: string) => {
 
 const registerBackupCompletion = async () => {
     const today = new Date();
-    const todayStr = today.toISOString().split('T')[0]; 
+    const dateParts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Guatemala', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(today).reduce<Record<string, string>>((parts, part) => {
+        if (part.type !== 'literal') parts[part.type] = part.value;
+        return parts;
+    }, {});
+    const todayStr = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
     const displayStr = today.toLocaleString('es-GT', { timeZone: 'America/Guatemala', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: true });
     await setDoc(doc(db, 'system_settings', 'backup_config'), { lastBackupDate: todayStr, lastBackupDisplay: displayStr, lastBackupTs: Date.now() }, { merge: true });
 };

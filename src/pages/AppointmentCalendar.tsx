@@ -189,6 +189,11 @@ const CustomMonthView = React.memo(({
                             IGSS
                           </span>
                         )}
+                        {(app as any).outOfSchedule && (
+                          <span className="px-1 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-300 text-[9px] font-extrabold uppercase tracking-[0.12em]">
+                            ⏰
+                          </span>
+                        )}
                         {app.modality === 'Virtual' ? <Video className="w-3 h-3 flex-shrink-0" /> : <Users className="w-3 h-3 flex-shrink-0" />}
                         <span className="truncate">{format(app.date, 'HH:mm')} {resolvedName}</span>
                       </div>
@@ -221,10 +226,12 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
   const isAdmin = user?.role === 'admin';
   const isReceptionist = user?.role === 'receptionist';
   const isResident = user?.role === 'resident';
+  const isAsistente = user?.role === 'asistente';
+  const isCashier = user?.role === 'cashier';
   // DESACTIVACION TEMPORAL: enfermeria/residente.
-  const ENABLE_NURSE_RESIDENT_FLOW = false;
+  const ENABLE_NURSE_RESIDENT_FLOW = true;
 
-  const canCreate = isAdmin || isReceptionist;
+  const canCreate = isAdmin || isReceptionist || isCashier;
 
   const [appointments, setAppointments] = useState<CalendarAppointment[]>([]);
   const [rawAppointments, setRawAppointments] = useState<CalendarAppointment[]>([]);
@@ -233,6 +240,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [patients, setPatients] = useState<Patient[]>([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isCreatingAppointment, setIsCreatingAppointment] = useState(false);
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(undefined);
 
   const [selectedAppointment, setSelectedAppointment] = useState<Appointment | null>(null);
@@ -354,8 +362,11 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
           setSpecialties(specialtiesList);
         }
 
+        // ASISTENTE: solo cargar sus pacientes asignados (no toda la base)
         const [pats, users] = await Promise.all([
-          patientService.getAll(),
+          isAsistente && user?.uid
+            ? patientService.getByAssignedAsistente(user.uid)
+            : patientService.getAll(),
           userService.getAllUsers()
         ]);
         setPatients(pats);
@@ -403,7 +414,10 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
   useEffect(() => {
     let apps = [...rawAppointments];
 
-    if (isDoctor) {
+    // ASISTENTE: solo citas de pacientes asignados (patientLookup ya solo trae los asignados)
+    if (isAsistente) {
+      apps = apps.filter(app => patientLookup.has(app.patientId));
+    } else if (isDoctor) {
       apps = apps.filter(app => app.doctorId === user?.uid);
     } else {
       if (selectedSpecialty !== 'all') {
@@ -436,7 +450,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
     }
 
     setAppointments(apps);
-  }, [rawAppointments, selectedDoctorId, selectedSpecialty, selectedStatus, patientSearchTerm, patientLookup, isDoctor, user?.uid, doctors]);
+  }, [rawAppointments, selectedDoctorId, selectedSpecialty, selectedStatus, patientSearchTerm, patientLookup, isDoctor, user?.uid, doctors, isAsistente]);
 
   /* DEPRECATED: loadData manual
   const loadData = async () => { ... } 
@@ -461,24 +475,36 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
   };
 
   const handleCreateAppointment = async (data: any) => {
+    if (isCreatingAppointment) return;
+    setIsCreatingAppointment(true);
     try {
       await appointmentService.createAppointment({ ...data, createdBy: user?.uid || 'system' }, user?.email || 'system@humana.com');
       toast.success("Cita agendada correctamente");
+      setIsModalOpen(false);
+      return true;
     } catch (error: any) {
       console.error("Error al guardar la cita:", error);
       const message = typeof error?.message === 'string' && error.message.trim()
         ? error.message
         : "Ocurrió un error al guardar la cita.";
       toast.error(message);
+      return false;
+    } finally {
+      setIsCreatingAppointment(false);
     }
   };
+
+  const patchAppointmentLocally = useCallback((id: string, updates: Partial<Appointment>) => {
+    setRawAppointments(prev => prev.map(a => (a.id === id ? { ...a, ...updates } : a)));
+    setSelectedAppointment(prev => (prev?.id === id ? { ...prev, ...updates } : prev));
+  }, []);
 
   const handleConfirmPhone = async (id: string, method: string) => {
     const loadingToast = toast.loading("Confirmando...");
     try {
       await appointmentService.confirmByPhone(id, user?.uid || 'unknown', method);
       toast.success("Confirmada exitosamente", { id: loadingToast });
-      setSelectedAppointment(prev => prev?.id === id ? { ...prev, status: 'confirmed_phone' as any } : prev);
+      patchAppointmentLocally(id, { status: 'confirmed_phone' as any, confirmedBy: user?.uid, confirmationMethod: method as any });
       setIsDetailsModalOpen(false);
     } catch (e: any) {
       console.error(e);
@@ -491,7 +517,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
     try {
       await appointmentService.registerPayment(id, user?.uid || 'unknown', receipt, amt);
       toast.success("Pago registrado", { id: loadingToast });
-      setSelectedAppointment(prev => prev?.id === id ? { ...prev, status: 'paid_checked_in' as any } : prev);
+      patchAppointmentLocally(id, { status: 'paid_checked_in' as any, paymentReceipt: receipt, paymentAmount: amt });
       setIsDetailsModalOpen(false);
     } catch (e: any) {
       console.error(e);
@@ -517,6 +543,8 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
         new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout-Firebase')), 5000))
       ]);
 
+      const newStatus = reason === 'no_show_internal' ? 'no_show' : 'cancelled';
+      patchAppointmentLocally(id, { status: newStatus as any });
       toast.success(reason === 'no_show_internal' ? "Cita marcada como 'No se presentó'" : "Cancelada", { id: loadingToast });
 
       if (selectedAppointment && reason !== 'no_show_internal') {
@@ -565,6 +593,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
         editorName: user?.name || 'Unknown',
         editorEmail: user?.email || 'system@humana.com'
       });
+      patchAppointmentLocally(id, updates);
       toast.success("Cita actualizada");
       setIsDetailsModalOpen(false);
     } catch (error) {
@@ -598,6 +627,11 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
         {event.isIGSS && (
           <span className="px-1 py-0.5 rounded bg-fuchsia-100 text-fuchsia-700 border border-fuchsia-300 text-[9px] font-extrabold uppercase tracking-[0.12em]">
             IGSS
+          </span>
+        )}
+        {(event as any).outOfSchedule && (
+          <span className="px-1 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-300 text-[9px] font-extrabold uppercase tracking-[0.12em]">
+            ⏰
           </span>
         )}
         {event.modality === 'Virtual' ? <Video className="w-3 h-3 flex-shrink-0" /> : <Users className="w-3 h-3 flex-shrink-0" />}
@@ -818,9 +852,9 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
         doctors={isDoctor ? [{ ...user, uid: user.uid } as UserProfile] : doctors}
         patients={patients}
         initialDate={selectedDate}
-        onCreatePatientClick={() => { }}
         preSelectedPatientId={null}
         existingAppointments={appointments}
+        isSaving={isCreatingAppointment}
       />
 
       <AppointmentDetailsModal
@@ -845,6 +879,7 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
           isOpen={showResidentIntakeModal}
           onClose={() => setShowResidentIntakeModal(false)}
           patient={residentPatient}
+          appointmentId={residentAppointment.id}
           currentUser={user}
           onSaveComplete={async () => {
             if (!residentAppointment.id) return;
@@ -919,6 +954,11 @@ export const AppointmentCalendar: React.FC<AppointmentCalendarProps> = ({ user }
                           {app.isIGSS && (
                             <span className="px-1.5 py-0.5 rounded bg-fuchsia-100 text-fuchsia-700 border border-fuchsia-300 text-[9px] font-extrabold uppercase tracking-[0.12em]">
                               IGSS
+                            </span>
+                          )}
+                          {(app as any).outOfSchedule && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-300 text-[9px] font-extrabold uppercase tracking-[0.12em]">
+                              Fuera de horario
                             </span>
                           )}
                         </div>

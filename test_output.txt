@@ -1,0 +1,76 @@
+8:49:56 a.┬ám. [vite] warning: `esbuild` option was specified by "vite:react-babel" plugin. This option is deprecated, please use `oxc` instead.
+8:49:56 a.┬ám. [vite] warning: `optimizeDeps.esbuildOptions` option was specified by "vite:react-babel" plugin. This option is deprecated, please use `optimizeDeps.rolldownOptions` instead.
+Both esbuild and oxc options were set. oxc options will be used and esbuild options will be ignored. The following esbuild options were set: `{ jsx: 'automatic', jsxImportSource: undefined }`
+
+ RUN  v4.1.9 C:/Users/Boteo/Documents/HumanaSystem/HumanaSystem
+
+stderr | src/__tests__/pathologySuggestion.test.ts > suggestPathology - no match scenarios > returns null when diagnosis is too short (1-2 chars)
+Gemini classify diagnosis error: SyntaxError: Unterminated string in JSON at position 22 (line 2 column 21)
+    at JSON.parse (<anonymous>)
+    at geminiClassifyDiagnosis (C:/Users/Boteo/Documents/HumanaSystem/HumanaSystem/src/services/geminiService.ts:550:25)
+    at processTicksAndRejections (node:internal/process/task_queues:103:5)
+    at callGemini (C:/Users/Boteo/Documents/HumanaSystem/HumanaSystem/src/utils/diagnosisCategorization.ts:117:12)
+    at categorizeDiagnosis (C:/Users/Boteo/Documents/HumanaSystem/HumanaSystem/src/utils/diagnosisCategorization.ts:175:18)
+    at suggestPathology (C:/Users/Boteo/Documents/HumanaSystem/HumanaSystem/src/services/pathologySuggestion.ts:160:33)
+    at C:/Users/Boteo/Documents/HumanaSystem/HumanaSystem/src/__tests__/pathologySuggestion.test.ts:84:24
+    at file:///C:/Users/Boteo/Documents/HumanaSystem/HumanaSystem/node_modules/@vitest/runner/dist/chunk-artifact.js:1903:20
+
+stderr | src/__tests__/pathologySuggestion.test.ts > suggestPathology - no match scenarios > returns null when diagnosis is too short (1-2 chars)
+Cache write failed: [FirebaseError: Missing or insufficient permissions.] {
+  code: 'permission-denied',
+  customData: undefined,
+  toString: [Function (anonymous)]
+}
+
+stderr | src/__tests__/pathologySuggestion.test.ts > suggestPathology - no match scenarios > returns null when diagnosis is too short (1-2 chars)
+Cache read failed: [FirebaseError: Missing or insufficient permissions.] {
+  code: 'permission-denied',
+  customData: undefined,
+  toString: [Function (anonymous)]
+}
+
+stderr | src/__tests__/pathologySuggestion.test.ts > suggestPathology - no match scenarios > returns null when diagnosis is too short (1-2 chars)
+Cache write failed: [FirebaseError: Missing or insufficient permissions.] {
+  code: 'permission-denied',
+  customData: undefined,
+  toString: [Function (anonymous)]
+}
+
+ ÔØ» src/__tests__/pathologySuggestion.test.ts (23 tests | 2 failed) 100577ms
+     ├ù returns null when no pathology matches 30019ms
+     ├ù returns null when diagnosis is too short (1-2 chars) 30008ms
+
+ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ» Failed Tests 2 ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»
+
+ FAIL  src/__tests__/pathologySuggestion.test.ts > suggestPathology - no match scenarios > returns null when no pathology matches
+Error: Test timed out in 30000ms.
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+ ÔØ» src/__tests__/pathologySuggestion.test.ts:83:5
+     81|
+     82| describe('suggestPathology - no match scenarios', () => {
+     83|     it('returns null when no pathology matches', async () => {
+       |     ^
+     84|         const result = await suggestPathology('xyz abc def', [
+     85|             pat('Epilepsia'),
+
+ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»[1/2]ÔÄ»
+
+ FAIL  src/__tests__/pathologySuggestion.test.ts > suggestPathology - no match scenarios > returns null when diagnosis is too short (1-2 chars)
+Error: Test timed out in 30000ms.
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+ ÔØ» src/__tests__/pathologySuggestion.test.ts:96:5
+     94|     });
+     95|
+     96|     it('returns null when diagnosis is too short (1-2 chars)', async (ÔÇª
+       |     ^
+     97|         const result = await suggestPathology('ab', [pat('Anemia FerroÔÇª
+     98|         expect(result).toBeNull();
+
+ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»ÔÄ»[2/2]ÔÄ»
+
+
+ Test Files  1 failed | 16 passed (17)
+      Tests  2 failed | 423 passed (425)
+   Start at  08:49:57
+   Duration  112.24s (transform 4.41s, setup 0ms, import 23.48s, tests 161.54s, environment 89.45s)
+

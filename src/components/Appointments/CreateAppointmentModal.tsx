@@ -2,12 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { X, Calendar as CalendarIcon, Clock, User, Stethoscope, AlertCircle, Plus } from 'lucide-react';
+import { X, Calendar as CalendarIcon, Clock, User, Stethoscope, AlertCircle, Plus, AlertTriangle } from 'lucide-react';
 import { UserProfile, Patient, Appointment, Specialty } from '../../types';
 import { toast } from 'sonner';
 import { doctorScheduleService } from '../../services/doctorScheduleService';
 import { getSpecialties } from '../../services/inventoryService';
 import { patientService, getPatientByDPI } from '../../services/patientService';
+import { appointmentService } from '../../services/appointmentService';
+import { hasRequiredTransferSpecialty, isAppointmentWithinTransferWindow } from '../../utils/immediateTransfer';
+import { ENABLE_NURSE_RESIDENT_FLOW, requiresNurseVitals, shouldRouteToNurse } from '../../utils/nurseVitalsPolicy';
 
 const formatDateInput = (date: Date) => {
   const year = date.getFullYear();
@@ -24,7 +27,7 @@ const appointmentFormSchema = z.object({
   date: z.string().min(1, "Fecha requerida"),
   time: z.string().min(1, "Hora requerida"),
   reason: z.string().optional(),
-  reasonForConsultation: z.string().min(1, "Seleccione una razón de consulta"),
+  reasonForConsultation: z.string().optional(),
   consultationType: z.enum(['Nueva', 'Reconsulta']),
   modality: z.enum(['Virtual', 'Presencial']),
   isIGSS: z.boolean().default(false),
@@ -45,6 +48,13 @@ const appointmentFormSchema = z.object({
     message: "Duración debe estar entre 10 y 240 minutos",
   }
 ).superRefine((data, ctx) => {
+  if (data.consultationType === 'Nueva' && (!data.reasonForConsultation || !data.reasonForConsultation.trim())) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['reasonForConsultation'],
+      message: 'Seleccione una razón de consulta',
+    });
+  }
   if (data.isIGSS && !data.igssType) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -59,11 +69,11 @@ type FormData = z.infer<typeof appointmentFormSchema>;
 interface CreateAppointmentModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSubmit: (data: any) => void;
+  onSubmit: (data: any) => Promise<boolean | void> | boolean | void;
   doctors: UserProfile[];
   patients: Patient[];
   initialDate?: Date;
-  onCreatePatientClick: () => void; 
+  onCreatePatientClick?: () => void; 
   preSelectedPatientId?: string | null; 
   existingAppointments?: Appointment[];
   isSaving?: boolean;
@@ -81,9 +91,6 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
   existingAppointments = [],
   isSaving = false
 }) => {
-  // DESACTIVACION TEMPORAL: enfermeria/residente fuera de flujo.
-  // Cambiar a `true` cuando se quiera reactivar.
-  const ENABLE_NURSE_RESIDENT_FLOW = false;
   const { register, handleSubmit, formState: { errors }, reset, setValue, watch } = useForm<FormData>({
     resolver: zodResolver(appointmentFormSchema),
     defaultValues: {
@@ -94,21 +101,45 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
     }
   });
 
-  const [goToNurse, setGoToNurse] = useState(false);
   const [specialties, setSpecialties] = useState<Specialty[]>([]);
   const [patientSearchTerm, setPatientSearchTerm] = useState('');
   const [isPatientDropdownOpen, setIsPatientDropdownOpen] = useState(false);
   const [patientSearchResults, setPatientSearchResults] = useState<Patient[] | null>(null);
   const [selectedPatientObj, setSelectedPatientObj] = useState<Patient | null>(null);
+  const [pendingTransfer, setPendingTransfer] = useState<Appointment | null>(null);
+  const [transferAdmins, setTransferAdmins] = useState<Array<{ uid: string; name: string }>>([]);
+  const [transferAdminUid, setTransferAdminUid] = useState('');
+  const [transferAuthorizationCode, setTransferAuthorizationCode] = useState('');
+  const [checkingTransfer, setCheckingTransfer] = useState(false);
+  const [showOutOfScheduleConfirm, setShowOutOfScheduleConfirm] = useState(false);
+  const [outOfScheduleMessage, setOutOfScheduleMessage] = useState('');
+  const [pendingOutOfSchedulePayload, setPendingOutOfSchedulePayload] = useState<any>(null);
+  const [isPreparingSubmission, setIsPreparingSubmission] = useState(false);
   const consultationType = watch('consultationType');
   const isIGSS = watch('isIGSS');
   const selectedPatientId = watch('patientId');
+  const selectedReasonForConsultation = watch('reasonForConsultation');
+
+  // En reconsultas no se llena el motivo de consulta (ni residencia ni recepción)
+  useEffect(() => {
+    if (consultationType === 'Reconsulta') {
+      setValue('reasonForConsultation', '');
+    }
+  }, [consultationType, setValue]);
   const formatDoctorSpecialties = (doctor: UserProfile) => {
     const list = Array.isArray(doctor.specialties) && doctor.specialties.length > 0
       ? doctor.specialties
       : (doctor.specialty ? [doctor.specialty] : []);
     return list.join(', ');
   };
+  const transferDoctors = pendingTransfer
+    ? doctors.filter(doctor => {
+      const doctorSpecialties = Array.isArray(doctor.specialties) && doctor.specialties.length > 0
+        ? doctor.specialties
+        : (doctor.specialty ? [doctor.specialty] : []);
+      return hasRequiredTransferSpecialty(doctorSpecialties, pendingTransfer.immediateTransferSpecialty || '');
+    })
+    : doctors;
   const formatPatientLabel = (patient: Patient) => {
     const parts = [];
     if (patient.dpi) parts.push(`DPI ${patient.dpi}`);
@@ -154,6 +185,33 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
   }, [preSelectedPatientId, setValue, patients]);
 
   useEffect(() => {
+    let active = true;
+    setPendingTransfer(null);
+    setTransferAdmins([]);
+    setTransferAdminUid('');
+    setTransferAuthorizationCode('');
+    if (!isOpen || !selectedPatientId) return () => { active = false; };
+    setCheckingTransfer(true);
+    appointmentService.findPendingImmediateTransfer(selectedPatientId)
+      .then(async transfer => {
+        if (!active || !transfer) return;
+        setPendingTransfer(transfer);
+        setValue('reasonForConsultation', transfer.immediateTransferSpecialty || '', { shouldValidate: true });
+        setValue('doctorId', '', { shouldValidate: false });
+        const admins = await appointmentService.getTransferAuthorizationAdmins();
+        if (!active) return;
+        setTransferAdmins(admins);
+        setTransferAdminUid(admins[0]?.uid || '');
+      })
+      .catch(error => {
+        console.error('Error revisando transferencias inmediatas pendientes:', error);
+        if (active) toast.error('No se pudo verificar si el paciente tiene una transferencia pendiente.');
+      })
+      .finally(() => { if (active) setCheckingTransfer(false); });
+    return () => { active = false; };
+  }, [isOpen, selectedPatientId, setValue]);
+
+  useEffect(() => {
     const term = patientSearchTerm.trim();
     if (!term) {
       setPatientSearchResults(null);
@@ -184,10 +242,53 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
     reset();
     setPatientSearchTerm('');
     setIsPatientDropdownOpen(false);
+    setShowOutOfScheduleConfirm(false);
+    setPendingOutOfSchedulePayload(null);
     onClose();
   };
 
+  const confirmOutOfSchedule = async () => {
+    if (pendingOutOfSchedulePayload && !isSaving) {
+      const result = await onSubmit(pendingOutOfSchedulePayload);
+      if (result === false) return;
+      reset();
+      setPatientSearchTerm('');
+      setIsPatientDropdownOpen(false);
+      setShowOutOfScheduleConfirm(false);
+      setPendingOutOfSchedulePayload(null);
+    }
+  };
+
+  const cancelOutOfSchedule = () => {
+    setShowOutOfScheduleConfirm(false);
+    setPendingOutOfSchedulePayload(null);
+  };
+
+  const appendTransferAuthorization = (payload: Record<string, any>) => {
+    if (!pendingTransfer) return true;
+    if (!isAppointmentWithinTransferWindow(payload.date, Number(pendingTransfer.immediateTransferDeadline))) {
+      toast.error('La nueva cita debe iniciar dentro de las 24 horas de la transferencia para aplicar la consulta gratis.');
+      return false;
+    }
+    const normalize = (value: string) => value.trim().toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (normalize(selectedReasonForConsultation || '') !== normalize(pendingTransfer.immediateTransferSpecialty || '')) {
+      toast.error(`Esta transferencia requiere asignar la cita a ${pendingTransfer.immediateTransferSpecialty || 'la especialidad solicitada'}.`);
+      return false;
+    }
+    if (!transferAdminUid || !transferAuthorizationCode.trim()) {
+      toast.error('Seleccione al administrador e ingrese su código para autorizar la consulta gratis.');
+      return false;
+    }
+    payload.transferOriginAppointmentId = pendingTransfer.id;
+    payload.transferAdminUid = transferAdminUid;
+    payload.transferAuthorizationCode = transferAuthorizationCode.trim();
+    return true;
+  };
+
   const handleFormSubmit = async (data: FormData) => {
+    if (isSaving || isPreparingSubmission) return;
+    setIsPreparingSubmission(true);
+    try {
     const startDateTime = new Date(`${data.date}T${data.time}`);
     startDateTime.setSeconds(0, 0);
     const baseDurationMinutes = data.consultationType === 'Nueva' ? 60 : 30;
@@ -252,6 +353,37 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
     try {
       const validation = await doctorScheduleService.validateAppointmentForDoctor(data.doctorId, startDateTime);
       if (!validation.ok) {
+        const isTimeWindowError = validation.message?.includes('atiende de') || validation.message?.includes('no está disponible');
+        if (isTimeWindowError && validation.message?.includes('atiende de')) {
+          // Fuera de horario — ofrecer opción de forzar
+          const patient = selectedPatientObj?.id === data.patientId
+            ? selectedPatientObj
+            : patients.find(p => p.id === data.patientId);
+          let finalPatientName = patient?.fullName || 'Desconocido';
+          const doctor = doctors.find(d => d.uid === data.doctorId);
+          const payload: any = {
+            patientId: data.patientId,
+            patientName: finalPatientName,
+            doctorId: data.doctorId,
+            doctorName: doctor?.name || 'Desconocido',
+            date: startDateTime,
+            endDate: endDateTime,
+            reason: data.reason,
+            reasonForConsultation: data.reasonForConsultation,
+            duration: durationMinutes,
+            consultationType: data.consultationType,
+            modality: data.modality,
+            goToNurse: shouldRouteToNurse(data.reasonForConsultation),
+            isIGSS: data.isIGSS,
+            outOfSchedule: true,
+          };
+          if (data.isIGSS && data.igssType) payload.igssType = data.igssType;
+          if (!appendTransferAuthorization(payload)) return;
+          setPendingOutOfSchedulePayload(payload);
+          setOutOfScheduleMessage(validation.message);
+          setShowOutOfScheduleConfirm(true);
+          return;
+        }
         toast.error(validation.message || "El horario del médico no permite esta cita.");
         return;
       }
@@ -299,17 +431,21 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
       duration: durationMinutes,
       consultationType: data.consultationType,
       modality: data.modality,
-      // Temporalmente toda cita va directo con doctor tras pago.
-      // Se conserva el campo para reactivar luego.
-      goToNurse: ENABLE_NURSE_RESIDENT_FLOW ? (data.consultationType === 'Reconsulta' ? goToNurse : true) : false,
+      goToNurse: shouldRouteToNurse(data.reasonForConsultation),
       isIGSS: data.isIGSS
     };
     if (data.isIGSS && data.igssType) {
       payload.igssType = data.igssType;
     }
 
-    onSubmit(payload);
+    if (!appendTransferAuthorization(payload)) return;
+
+    const result = await onSubmit(payload);
+    if (result === false) return;
     reset();
+    } finally {
+      setIsPreparingSubmission(false);
+    }
   };
   const normalizeSearch = (t: string) => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
   const filteredPatients = patientSearchTerm.trim()
@@ -394,14 +530,16 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
                     )}
                   </div>
                   {/* BOTÓN NUEVO PACIENTE */}
-                  <button 
-                      type="button"
-                      onClick={onCreatePatientClick}
-                      className="bg-brand-700 text-white p-2 rounded-lg hover:bg-brand-800 transition shadow-sm"
-                      title="Crear Nuevo Paciente"
-                  >
-                      <Plus className="w-5 h-5" />
-                  </button>
+                  {onCreatePatientClick && (
+                    <button 
+                        type="button"
+                        onClick={onCreatePatientClick}
+                        className="bg-brand-700 text-white p-2 rounded-lg hover:bg-brand-800 transition shadow-sm"
+                        title="Crear Nuevo Paciente"
+                    >
+                        <Plus className="w-5 h-5" />
+                    </button>
+                  )}
               </div>
               {errors.patientId && <p className="text-sm text-red-500">{errors.patientId.message}</p>}
             </div>
@@ -415,7 +553,7 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
                   className="w-full pl-10 pr-4 py-2 rounded-lg border border-slate-200 focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all bg-slate-50"
                 >
                   <option value="">Seleccione...</option>
-                  {doctors.map(d => {
+                  {transferDoctors.map(d => {
                     const label = formatDoctorSpecialties(d);
                     return (
                       <option key={d.uid} value={d.uid}>
@@ -425,6 +563,7 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
                   })}
                 </select>
               </div>
+              {pendingTransfer && transferDoctors.length === 0 && <p role="alert" className="text-sm font-semibold text-red-700">No hay médicos activos con la especialidad requerida para esta transferencia.</p>}
               {errors.doctorId && <p className="text-sm text-red-500">{errors.doctorId.message}</p>}
             </div>
           </div>
@@ -542,55 +681,67 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
             </div>
           )}
 
-          {consultationType === 'Reconsulta' && ENABLE_NURSE_RESIDENT_FLOW && (
+          {ENABLE_NURSE_RESIDENT_FLOW && selectedReasonForConsultation && (
             <div className="space-y-1">
-              <label className="block text-sm font-medium text-slate-700">Paso por enfermería</label>
-              <div className="flex gap-4">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="radio"
-                    checked={goToNurse}
-                    onChange={() => setGoToNurse(true)}
-                    className="w-4 h-4 text-blue-600 border-gray-300 focus:ring-blue-500"
-                  />
-                  <span className="text-sm text-slate-600">Con enfermería</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="radio"
-                    checked={!goToNurse}
-                    onChange={() => setGoToNurse(false)}
-                    className="w-4 h-4 text-blue-600 border-gray-300 focus:ring-blue-500"
-                  />
-                  <span className="text-sm text-slate-600">Directo con doctor</span>
-                </label>
-              </div>
-              <p className="text-[11px] text-slate-500">
-                Solo aplica para reconsultas y define si se pasa por enfermería.
-              </p>
+              <p className="text-sm font-semibold text-slate-700">Ruta de atención</p>
+              <p className="text-sm text-amber-800">{requiresNurseVitals(selectedReasonForConsultation)
+                ? 'Signos vitales obligatorios con enfermería antes de la consulta.'
+                : 'Psicología y Nutrición: directo con el profesional, sin signos vitales obligatorios.'}</p>
             </div>
           )}
-          {consultationType === 'Reconsulta' && !ENABLE_NURSE_RESIDENT_FLOW && (
+          {!ENABLE_NURSE_RESIDENT_FLOW && (
             <div className="space-y-1">
               <label className="block text-sm font-medium text-slate-700">Ruta de atención</label>
-              <p className="text-sm text-emerald-700 font-semibold">Directo con doctor (temporal)</p>
+              <p className="text-sm text-emerald-700 font-semibold">Directo con doctor (enfermería desactivada temporalmente)</p>
             </div>
           )}
 
-          {/* Razón de Consulta (Especialidad) */}
-          <div className="space-y-1">
-            <label className="block text-sm font-medium text-slate-700">Razón de Consulta</label>
-            <select 
-              {...register('reasonForConsultation')}
-              className="w-full px-4 py-2 rounded-lg border border-slate-200 focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all bg-slate-50"
-            >
-              <option value="">Seleccione especialidad...</option>
-              {specialties.map(s => (
-                <option key={s.id || s.name} value={s.name}>{s.name}</option>
-              ))}
-            </select>
-            {errors.reasonForConsultation && <p className="text-xs text-red-500">{errors.reasonForConsultation.message}</p>}
-          </div>
+          {/* Razón de Consulta (Especialidad) — solo en primeras consultas */}
+          {consultationType !== 'Reconsulta' && (
+            <div className="space-y-1">
+              <label className="block text-sm font-medium text-slate-700">Razón de Consulta</label>
+              <select 
+                {...register('reasonForConsultation')}
+                className="w-full px-4 py-2 rounded-lg border border-slate-200 focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all bg-slate-50"
+              >
+                <option value="">Seleccione especialidad...</option>
+                {specialties.map(s => (
+                  <option key={s.id || s.name} value={s.name}>{s.name}</option>
+                ))}
+              </select>
+              {errors.reasonForConsultation && <p className="text-xs text-red-500">{errors.reasonForConsultation.message}</p>}
+            </div>
+          )}
+
+          {pendingTransfer && (
+            <section className="space-y-3 rounded-2xl border-2 border-red-300 bg-red-50 p-4" aria-label="Transferencia inmediata detectada">
+              <div className="flex items-start gap-3 text-red-800">
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+                <div>
+                  <p className="font-bold">Transferencia inmediata detectada</p>
+                  <p className="mt-1 text-sm">Asignar a <strong>{pendingTransfer.immediateTransferSpecialty}</strong> antes del {new Date(pendingTransfer.immediateTransferDeadline || 0).toLocaleString('es-GT', { timeZone: 'America/Guatemala' }).replace(',', '')}. La cita será gratis si se valida el código de un administrador.</p>
+                </div>
+              </div>
+              {selectedReasonForConsultation?.trim().toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '') !== pendingTransfer.immediateTransferSpecialty?.trim().toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '') && (
+                <p className="text-sm font-semibold text-red-700">Seleccione “{pendingTransfer.immediateTransferSpecialty}” como razón de consulta para continuar esta transferencia.</p>
+              )}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-red-800">Administrador que autoriza</label>
+                  <select value={transferAdminUid} onChange={event => setTransferAdminUid(event.target.value)} className="w-full rounded-xl border border-red-200 bg-white px-3 py-2.5 text-sm text-slate-800" required>
+                    <option value="">Seleccione administrador</option>
+                    {transferAdmins.map(admin => <option key={admin.uid} value={admin.uid}>{admin.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-red-800">Código de autorización</label>
+                  <input type="password" autoComplete="off" value={transferAuthorizationCode} onChange={event => setTransferAuthorizationCode(event.target.value)} placeholder="Código del administrador" className="w-full rounded-xl border border-red-200 bg-white px-3 py-2.5 text-sm text-slate-800" required />
+                </div>
+              </div>
+              {transferAdmins.length === 0 && <p className="text-sm font-semibold text-red-700">No hay administradores activos con código configurado. No se puede autorizar esta cita gratis.</p>}
+              <p className="text-xs text-red-700">El sistema verificará el código antes de guardar la cita y la asociará a esta transferencia. No se guarda el código ingresado.</p>
+            </section>
+          )}
 
           {/* Observaciones */}
           <div className="space-y-4">
@@ -625,15 +776,51 @@ export const CreateAppointmentModal: React.FC<CreateAppointmentModalProps> = ({
             </button>
             <button 
               type="submit"
-              disabled={isSaving}
+              disabled={isSaving || isPreparingSubmission}
               className="px-6 py-2 bg-brand-700 text-white hover:bg-brand-800 rounded-lg transition-colors font-medium shadow-lg shadow-brand-700/25 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {isSaving ? 'Agendando...' : 'Agendar Cita'}
+              {isSaving || isPreparingSubmission ? 'Agendando...' : 'Agendar Cita'}
             </button>
           </div>
 
         </form>
       </div>
+
+      {/* Modal de confirmación: Cita fuera de horario */}
+      {showOutOfScheduleConfirm && (
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="bg-amber-500 px-6 py-4 flex items-center gap-3">
+              <AlertTriangle className="w-6 h-6 text-white" />
+              <h3 className="text-lg font-bold text-white">Cita Fuera de Horario</h3>
+            </div>
+            <div className="p-6 space-y-4">
+              <p className="text-sm text-slate-700">
+                {outOfScheduleMessage}
+              </p>
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-4">
+                <p className="text-sm text-amber-800 font-medium">
+                  Esta cita se creará con un badge indicando que es <strong>fuera del horario del doctor</strong>. Quedará registrado en el sistema para control.
+                </p>
+              </div>
+            </div>
+            <div className="px-6 py-4 border-t border-slate-100 flex items-center justify-end gap-3">
+              <button
+                onClick={cancelOutOfSchedule}
+                className="px-4 py-2 text-sm font-bold rounded-xl text-slate-500 hover:bg-slate-100 transition-colors"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={confirmOutOfSchedule}
+                className="px-6 py-2 text-sm font-bold rounded-xl bg-amber-500 text-white hover:bg-amber-600 transition-colors flex items-center gap-2"
+              >
+                <AlertTriangle className="w-4 h-4" /> Confirmar Fuera de Horario
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -4,7 +4,8 @@ import { useState, useEffect, useRef } from 'react';
 import { Toaster, toast } from 'sonner';
 import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
-import { auth, db } from './src/firebase/config.ts';
+import { httpsCallable } from 'firebase/functions';
+import { auth, db, functions } from './src/firebase/config.ts';
 import { DoctorStation } from './src/pages/DoctorStation.tsx';
 import { specialtyFormsService } from './src/services/specialtyFormsService.ts';
 import { UserProfile } from './src/types.ts';
@@ -52,6 +53,7 @@ export function App() {
   
   const sessionTimeoutRef = useRef<any>(null);
   const userDocUnsubRef = useRef<null | (() => void)>(null);
+  const authorizationMigrationUidRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!user || user.role !== 'admin') return;
@@ -137,13 +139,21 @@ export function App() {
                   startSessionTimer(sessionStart);
 
                   // B. Obtener Datos Usuario
-                  userDocUnsubRef.current = onSnapshot(doc(db, 'users', firebaseUser.uid), (userDoc) => {
+                  userDocUnsubRef.current = onSnapshot(doc(db, 'users', firebaseUser.uid), async (userDoc) => {
                       if (userDoc.exists()) {
                           const userData = userDoc.data() as any;
                           if (userData.isActive === false) {
                               handleLogout("Su cuenta ha sido desactivada.");
                               setIsAuthChecking(false);
                               return;
+                          }
+                          if (authorizationMigrationUidRef.current !== firebaseUser.uid) {
+                              authorizationMigrationUidRef.current = firebaseUser.uid;
+                              try {
+                                  await httpsCallable(functions, 'migrateLegacyAdminAuthorizationCodes')({});
+                              } catch (error) {
+                                  console.warn('No se pudo verificar la migración de códigos de autorización:', error);
+                              }
                           }
                           const specialties = Array.isArray(userData.specialties) && userData.specialties.length > 0
                               ? userData.specialties
@@ -181,6 +191,7 @@ export function App() {
                   setIsAuthChecking(false);
               }
           } else {
+              authorizationMigrationUidRef.current = null;
               setUser(null);
               setLoading(false);
               if (sessionTimeoutRef.current) clearTimeout(sessionTimeoutRef.current);

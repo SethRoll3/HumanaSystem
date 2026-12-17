@@ -1,7 +1,17 @@
 import React from 'react';
-import { CheckCircle, FileText, List, Lock, Zap, Search } from 'lucide-react';
+import { CheckCircle, FileText, List, Lock, Zap, Search, Pill, LogIn, Clock } from 'lucide-react';
 import { Appointment } from '../../types';
 import { MedicalSpinner } from '../ui/MedicalSpinner';
+import { hasCompleteNurseVitals, requiresNurseVitals } from '../../utils/nurseVitalsPolicy';
+
+// Formatear tiempo transcurrido entre dos timestamps
+const formatElapsed = (from: number, to: number): string => {
+  const diff = Math.max(0, to - from);
+  const totalMin = Math.floor(diff / 60000);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return h > 0 ? `${h}h ${m}min` : `${m} min`;
+};
 
 interface AgendaListViewPagination {
   currentPage: number;
@@ -18,13 +28,16 @@ interface AgendaListViewProps {
   isNurse: boolean;
   isReceptionist: boolean;
   isAdmin: boolean;
+  isAsistente?: boolean;
   isSaving: boolean;
   onOpenDetails: (appt: Appointment) => void;
   onOpenNurseIntake: (appt: Appointment) => void;
   onOpenResidentClinical: (appt: Appointment) => void;
+  onOpenResidentMedications?: (appt: Appointment) => void;
   onStartConsultation: (appt: Appointment) => void;
-  onToggleNurseFlow: (appt: Appointment) => void;
   onViewSummary: (appt: Appointment) => void;
+  onAttendPatient?: (appt: Appointment) => void;
+  onMarkPatientEntered?: (appt: Appointment) => void;
   pagination?: AgendaListViewPagination;
   searchTerm?: string;
   onSearchTermChange?: (value: string) => void;
@@ -43,13 +56,16 @@ export const AgendaListView: React.FC<AgendaListViewProps> = ({
   isNurse,
   isReceptionist,
   isAdmin,
+  isAsistente = false,
   isSaving,
   onOpenDetails,
   onOpenNurseIntake,
   onOpenResidentClinical,
+  onOpenResidentMedications,
   onStartConsultation,
-  onToggleNurseFlow,
   onViewSummary,
+  onAttendPatient,
+  onMarkPatientEntered,
   pagination,
   searchTerm,
   onSearchTermChange,
@@ -104,7 +120,7 @@ export const AgendaListView: React.FC<AgendaListViewProps> = ({
           <tr>
             <th className="p-4">Hora</th>
             <th className="p-4">Paciente</th>
-            <th className="p-4">Motivo</th>
+            <th className="p-4">Observaciones</th>
             <th className="p-4">Médico</th>
             <th className="p-4">Estado</th>
             <th className="p-4 text-right">Acción</th>
@@ -124,19 +140,21 @@ export const AgendaListView: React.FC<AgendaListViewProps> = ({
             const appointmentDate = appt.date instanceof Date ? appt.date : new Date(appt.date);
             const timeString = appointmentDate.toLocaleTimeString('es-GT', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Guatemala' });
             const isToday = appointmentDate.toDateString() === new Date().toDateString();
+            const isImmediateTransfer = !!appt.immediateTransfer;
             const dateLabel = appointmentDate.toLocaleDateString('es-GT', { day: '2-digit', month: '2-digit', year: 'numeric' });
             const isReadyForDoctor = appt.status === 'resident_intake';
             const isInProgress = appt.status === 'in_progress';
             // Flujo temporal sin enfermeria/residente: pago -> doctor.
             // Flujo original se conserva con enableNurseResidentFlow=true.
-            const canStartFromPaid = appt.status === 'paid_checked_in' && (!enableNurseResidentFlow || (appt.consultationType === 'Reconsulta' && appt.goToNurse === false));
+            const needsVitals = enableNurseResidentFlow && requiresNurseVitals(appt.reasonForConsultation);
+            const canStartFromPaid = appt.status === 'paid_checked_in' && !needsVitals;
             const showDoctorButton = isDoctor && appt.status !== 'completed' && appt.status !== 'no_show';
-            const isLocked = isDoctor && ((enableNurseResidentFlow && appt.consultationType === 'Nueva' && !appt.residentClinicalCompleted) || (!isReadyForDoctor && !isInProgress && !canStartFromPaid));
+            const isLocked = isDoctor && (!appt.checkedInAt || (enableNurseResidentFlow && appt.consultationType === 'Nueva' && !appt.residentClinicalCompleted) || (needsVitals && !hasCompleteNurseVitals(appt.nurseVitals?.values)) || (!isReadyForDoctor && !isInProgress && !canStartFromPaid));
             const canEditResidentFicha = enableNurseResidentFlow && isResident && appt.consultationType === 'Nueva' && !['in_progress', 'completed', 'cancelled', 'no_show'].includes(appt.status);
             const residentStatusLabel = isResident && appt.consultationType === 'Nueva' && appt.status === 'resident_intake';
 
             return (
-              <tr key={appt.id} className={`${isInProgress ? 'bg-amber-50/40' : 'hover:bg-slate-50/50 transition-colors'}`}>
+              <tr key={appt.id} className={`${isImmediateTransfer ? 'bg-red-50/70 border-l-4 border-l-red-600' : appt.transferFreeConsultation ? 'bg-emerald-50/60 border-l-4 border-l-emerald-600' : isInProgress ? 'bg-amber-50/40' : 'hover:bg-slate-50/50 transition-colors'}`}>
                 <td className="p-4 text-sm font-bold text-slate-500 font-mono">
                   <div>{timeString}</div>
                   <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider mt-1">
@@ -147,8 +165,25 @@ export const AgendaListView: React.FC<AgendaListViewProps> = ({
                   <div className="font-bold text-slate-800">{appt.patientName}</div>
                 </td>
                 <td className="p-4 text-sm text-slate-600 truncate max-w-[150px]">{appt.reason}</td>
-                <td className="p-4 text-sm font-medium text-brand-700">Dr. {appt.doctorName}</td>
+                <td className="p-4 text-sm font-medium text-brand-700">
+                  <div>Dr. {appt.doctorName}</div>
+                  <div className="mt-1 text-xs font-medium text-slate-500">
+                    Motivo de consulta: <span className="font-semibold text-slate-700">{appt.reasonForConsultation || 'Sin especificar'}</span>
+                  </div>
+                </td>
                 <td className="p-4">
+                  {isImmediateTransfer && (
+                    <div className="mb-2 rounded-lg border border-red-300 bg-red-100 px-2.5 py-2 text-left text-xs font-extrabold text-red-800">
+                      <span className="inline-flex items-center gap-1"><Zap className="h-3.5 w-3.5 fill-current" /> TRANSFERENCIA URGENTE</span>
+                      <div className="mt-1 font-bold">Asignar: {appt.immediateTransferSpecialty || 'Especialidad pendiente'}</div>
+                      {appt.immediateTransferDeadline && <div className="mt-0.5 font-medium">Antes de {new Date(appt.immediateTransferDeadline).toLocaleString('es-GT', { timeZone: 'America/Guatemala', dateStyle: 'short', timeStyle: 'short' })}</div>}
+                    </div>
+                  )}
+                  {appt.transferFreeConsultation && (
+                    <div className="mb-2 inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-100 px-2.5 py-1.5 text-xs font-extrabold text-emerald-800">
+                      <CheckCircle className="h-3.5 w-3.5" /> TRANSFERENCIA AUTORIZADA · GRATIS
+                    </div>
+                  )}
                   {appt.status === 'scheduled' && <span className="px-3 py-1 bg-slate-100 text-slate-500 rounded-full text-xs font-bold border border-slate-200">Agendada</span>}
                   {appt.status === 'confirmed_phone' && <span className="px-3 py-1 bg-yellow-100 text-yellow-700 rounded-full text-xs font-bold border border-yellow-200">Confirmada</span>}
                   {appt.status === 'paid_checked_in' && <span className="px-3 py-1 bg-green-100 text-green-700 rounded-full text-xs font-bold border border-green-200 flex w-fit items-center gap-1"><CheckCircle className="w-3 h-3"/> En Sala</span>}
@@ -167,79 +202,125 @@ export const AgendaListView: React.FC<AgendaListViewProps> = ({
                       </span>
                     </div>
                   )}
-                  {enableNurseResidentFlow && (isReceptionist || isAdmin) && appt.consultationType === 'Reconsulta' && (
+                  {(appt as any).outOfSchedule && (
+                    <div className="mt-2">
+                      <span className="inline-flex items-center gap-1 px-3 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-extrabold border border-amber-300 uppercase tracking-[0.12em] shadow-sm">
+                        ⏰ Fuera de horario
+                      </span>
+                    </div>
+                  )}
+                  {enableNurseResidentFlow && (isReceptionist || isAdmin) && (
                     <div className="mt-2 flex items-center gap-2">
                       <span className="text-[10px] text-slate-500 font-medium">
-                        Paso por enfermería:
+                        Signos vitales:
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => onToggleNurseFlow(appt)}
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
-                          appt.goToNurse === false
-                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                            : 'bg-amber-50 text-amber-700 border-amber-200'
-                        }`}
-                      >
-                        {appt.goToNurse === false ? 'Directo a doctor' : 'Con enfermería'}
-                      </button>
+                      <span className="px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-[10px] font-bold text-amber-800">
+                        {needsVitals ? 'Obligatorios · enfermería' : 'No aplican'}
+                      </span>
                     </div>
                   )}
                 </td>
-                <td className="p-4 text-right">
-                  {(isReceptionist || isAdmin) && (
-                    <button
-                      onClick={() => onOpenDetails(appt)}
-                      className="px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-slate-800 transition shadow-md flex items-center gap-2 ml-auto"
-                    >
-                      <FileText className="w-3 h-3" /> Ver Detalle / Boleta
-                    </button>
-                  )}
+                <td className="p-4">
+                  <div className="flex flex-col items-end gap-2">
+                    {/* Fila 1: Ver Detalle / Boleta */}
+                    {(isReceptionist || isAdmin) && (
+                      <button
+                        onClick={() => onOpenDetails(appt)}
+                        className="px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-bold hover:bg-slate-800 transition shadow-sm flex items-center gap-1.5"
+                      >
+                        <FileText className="w-3 h-3" /> Ver Detalle / Boleta
+                      </button>
+                    )}
 
-                  {enableNurseResidentFlow && isNurse && appt.status === 'paid_checked_in' && (
-                    <button
-                      onClick={() => onOpenNurseIntake(appt)}
-                      className="px-4 py-2 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700 transition shadow-md flex items-center gap-2 ml-auto"
-                    >
-                      <FileText className="w-3 h-3" /> Evaluación Enfermería
-                    </button>
-                  )}
+                    {/* Fila 2: Control de tiempo (Ingresó / Salió) */}
+                    {(isReceptionist || isAdmin) && !appt.checkedInAt && ['paid_checked_in', 'resident_intake', 'in_progress'].includes(appt.status) && onMarkPatientEntered && (() => {
+                      const apptTime = appt.date instanceof Date ? appt.date.getTime() : new Date(appt.date || 0).getTime();
+                      const isWithinWindow = Date.now() >= apptTime - (60 * 60 * 1000);
+                      if (!isWithinWindow) return null;
+                      return (
+                        <button
+                          onClick={() => onMarkPatientEntered(appt)}
+                          className="px-3 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-700 transition shadow-sm flex items-center gap-1.5"
+                        >
+                          <LogIn className="w-3 h-3" /> Paciente Ingresó
+                        </button>
+                      );
+                    })()}
 
-                  {enableNurseResidentFlow && isNurse && appt.status === 'completed' && (
-                    <button
-                      onClick={() => onViewSummary(appt)}
-                      className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold hover:bg-indigo-700 transition shadow-md flex items-center gap-2 ml-auto"
-                    >
-                      <List className="w-3 h-3" /> Ver Resumen
-                    </button>
-                  )}
+                    {appt.checkedInAt && appt.checkedOutAt && (
+                      <div className="px-3 py-1.5 bg-slate-100 rounded-lg text-xs font-bold text-slate-600 flex items-center gap-1.5">
+                        <Clock className="w-3 h-3" />
+                        {formatElapsed(appt.checkedInAt, appt.checkedOutAt)}
+                      </div>
+                    )}
 
-                  {canEditResidentFicha && (
-                    <button
-                      onClick={() => onOpenResidentClinical(appt)}
-                      className="px-4 py-2 bg-sky-600 text-white rounded-xl text-xs font-bold hover:bg-sky-700 transition shadow-md flex items-center gap-2 ml-auto"
-                    >
-                      <FileText className="w-3 h-3" />
-                      {appt.residentClinicalCompleted ? 'Editar ficha clínica' : 'Llenar ficha clínica'}
-                    </button>
-                  )}
+                    {/* Fila 3: Botones de enfermería/residente */}
+                    {enableNurseResidentFlow && isNurse && appt.status === 'paid_checked_in' && (
+                      <button
+                        onClick={() => onOpenNurseIntake(appt)}
+                        className="px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-bold hover:bg-amber-700 transition shadow-sm flex items-center gap-1.5"
+                      >
+                        <FileText className="w-3 h-3" /> Evaluación Enfermería
+                      </button>
+                    )}
 
-                  {showDoctorButton && (
-                    <button
-                      onClick={() => onStartConsultation(appt)}
-                      disabled={isLocked || isSaving}
-                      className={`
-                        px-4 py-2 rounded-xl text-xs font-bold shadow-sm transition-all flex items-center gap-2 ml-auto
-                        ${isLocked
-                          ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
-                          : 'bg-brand-600 text-white hover:bg-brand-700 shadow-brand-500/20 shadow-md'
-                        }
-                      `}
-                    >
-                      {isLocked ? <Lock className="w-3 h-3" /> : <Zap className="w-3 h-3" />}
-                      {isInProgress ? 'Continuar' : 'Atender'}
-                    </button>
-                  )}
+                    {enableNurseResidentFlow && isNurse && appt.status === 'completed' && (
+                      <button
+                        onClick={() => onViewSummary(appt)}
+                        className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-bold hover:bg-indigo-700 transition shadow-sm flex items-center gap-1.5"
+                      >
+                        <List className="w-3 h-3" /> Ver Resumen
+                      </button>
+                    )}
+
+                    {canEditResidentFicha && (
+                      <button
+                        onClick={() => onOpenResidentClinical(appt)}
+                        className="px-3 py-1.5 bg-sky-600 text-white rounded-lg text-xs font-bold hover:bg-sky-700 transition shadow-sm flex items-center gap-1.5"
+                      >
+                        <FileText className="w-3 h-3" />
+                        {appt.residentClinicalCompleted ? 'Editar ficha' : 'Llenar ficha'}
+                      </button>
+                    )}
+
+                    {enableNurseResidentFlow && isResident && !['cancelled', 'no_show'].includes(appt.status) && onOpenResidentMedications && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenResidentMedications(appt)}
+                        className="flex items-center gap-1.5 rounded-lg border border-sky-300 bg-white px-3 py-1.5 text-xs font-bold text-sky-800 hover:bg-sky-50"
+                      >
+                        <Pill className="h-3 w-3" /> Medicamentos
+                      </button>
+                    )}
+
+                    {/* Fila 4: Botón del doctor */}
+                    {showDoctorButton && (
+                      <button
+                        onClick={() => onStartConsultation(appt)}
+                        disabled={isLocked || isSaving}
+                        className={`
+                          px-3 py-1.5 rounded-lg text-xs font-bold shadow-sm transition-all flex items-center gap-1.5
+                          ${isLocked
+                            ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
+                            : 'bg-brand-600 text-white hover:bg-brand-700 shadow-md'
+                          }
+                        `}
+                      >
+                        {isLocked ? <Lock className="w-3 h-3" /> : <Zap className="w-3 h-3" />}
+                        {isInProgress ? 'Continuar' : 'Atender'}
+                      </button>
+                    )}
+
+                    {/* Fila 5: Asistente */}
+                    {isAsistente && appt.status === 'completed' && onAttendPatient && (
+                      <button
+                        onClick={() => onAttendPatient(appt)}
+                        className="px-3 py-1.5 bg-green-600 text-white rounded-lg text-xs font-bold hover:bg-green-700 transition shadow-sm flex items-center gap-1.5"
+                      >
+                        <Zap className="w-3 h-3" /> Atender
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             );

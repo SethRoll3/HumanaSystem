@@ -447,6 +447,51 @@ export const patientService = {
         } as Patient));
     },
 
+    async getByAssignedAsistente(asistenteId: string): Promise<Patient[]> {
+        const q = query(
+            collection(db, COLLECTION_NAME),
+            where('assignedAsistenteId', '==', asistenteId),
+            limit(500)
+        );
+        const snapshot = await getDocs(q);
+        return snapshot.docs.map(doc => ({
+            ...doc.data(),
+            id: doc.id
+        } as Patient));
+    },
+
+    /**
+     * Asigna automáticamente una asistente de acompañamiento al paciente.
+     * Se dispara cuando la cita es de una especialidad objetivo
+     * (Epilepsia, Parkinson, Dolor Agudo, Tumores Cerebrales).
+     * Si ya hay una asignada, no la cambia.
+     */
+    async autoAssignAsistente(patientId: string, specialty?: string): Promise<boolean> {
+        if (!patientId || !specialty) return false;
+        const norm = specialty.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const isTarget = ['epilepsia', 'parkinson', 'dolor', 'tumor'].some(k => norm.includes(k));
+        if (!isTarget) return false;
+
+        // Verificar si ya tiene asistente asignado
+        const patRef = doc(db, COLLECTION_NAME, patientId);
+        const patSnap = await getDoc(patRef);
+        if (!patSnap.exists()) return false;
+        if ((patSnap.data() as Patient).assignedAsistenteId) return false;
+
+        // Tomar la primera asistente activa (una sola usuaria por ahora; función reutilizable para round-robin futuro)
+        const usersSnap = await getDocs(query(
+            collection(db, 'users'),
+            where('role', '==', 'asistente'),
+            where('isActive', '==', true),
+            limit(1)
+        ));
+        if (usersSnap.empty) return false;
+        const asistenteId = usersSnap.docs[0].id;
+
+        await updateDoc(patRef, { assignedAsistenteId: asistenteId });
+        return true;
+    },
+
     async create(data: any) {
         return createPatient(data);
     },

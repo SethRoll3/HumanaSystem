@@ -19,6 +19,7 @@ import { EG_DURATIONS } from '../../constants';
 const EMOTIONAL_SPECIALTIES = ['Psiquiatria', 'Psicologia', 'Neuropsicologia'];
 const normalizeText = (t: string) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 const isFilled = (v: any) => typeof v === 'string' && v.trim().length > 0;
+const newOrderId = () => (globalThis.crypto?.randomUUID?.() || `order-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 
 type Step = 'overview' | 'resonance' | 'eeg' | 'emotional' | 'review';
 interface StepDescriptor { id: Step; label: string; icon: React.ReactNode; available: boolean; }
@@ -78,7 +79,7 @@ export const ExamValidationModal: React.FC<ExamValidationModalProps> = ({
         setValue('resonanceOrders', next, { shouldDirty: true });
     };
     const addResonanceOrder = () => {
-        const next: ResonanceOrder[] = [...resonanceOrders, { examName: resonanceOrders[0]?.examName || 'Resonancia Magnetica', probableDiagnosis: '', attentionNotes: '', sendResultsTo: 'Oficinas Zona 10' }];
+        const next: ResonanceOrder[] = [...resonanceOrders, { id: newOrderId(), examName: resonanceOrders[0]?.examName || 'Resonancia Magnetica', probableDiagnosis: '', attentionNotes: '', sendResultsTo: 'Oficinas Zona 10' }];
         setValue('resonanceOrders', next, { shouldDirty: true });
     };
     const removeResonanceOrder = (idx: number) => { setValue('resonanceOrders', resonanceOrders.filter((_, i) => i !== idx), { shouldDirty: true }); };
@@ -88,7 +89,7 @@ export const ExamValidationModal: React.FC<ExamValidationModalProps> = ({
         setValue('eegOrders', next, { shouldDirty: true });
     };
     const addEegOrder = () => {
-        const next: EegOrder[] = [...eegOrders, { examName: eegOrders[0]?.examName || 'EEG', probableDiagnosis: '', duration: EG_DURATIONS[1], cctcg: false, cpc: false, cpcSecGeneralizadas: false, ausencias: false, crisisMioclonicas: false, crisisEstaticas: false, specialIndications: '', medicatedWith: '', videoMonitoringHours: '', videoMonitoringSleepDeprivation: 'No', ictalVideoHours: '', ictalSleepDeprivation: 'No', spikeDetection64: false, spikeDetection128: false, spikeDetectionHours: '', p300: false }];
+        const next: EegOrder[] = [...eegOrders, { id: newOrderId(), examName: eegOrders[0]?.examName || 'EEG', probableDiagnosis: '', duration: EG_DURATIONS[1], cctcg: false, cpc: false, cpcSecGeneralizadas: false, ausencias: false, crisisMioclonicas: false, crisisEstaticas: false, specialIndications: '', medicatedWith: '', videoMonitoringHours: '', videoMonitoringSleepDeprivation: 'No', ictalVideoHours: '', ictalSleepDeprivation: 'No', spikeDetection64: false, spikeDetection128: false, spikeDetectionHours: '', p300: false }];
         setValue('eegOrders', next, { shouldDirty: true });
     };
     const removeEegOrder = (idx: number) => { setValue('eegOrders', eegOrders.filter((_, i) => i !== idx), { shouldDirty: true }); };

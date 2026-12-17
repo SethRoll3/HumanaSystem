@@ -13,6 +13,16 @@ const formatDateKey = (date: Date) => {
   return `${year}-${month}-${day}`;
 };
 
+const timestampMillis = (value: any): number => {
+  if (!value) return 0;
+  if (typeof value.toMillis === 'function') return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number') return value;
+  if (typeof value.seconds === 'number') return value.seconds * 1000;
+  const parsed = new Date(value).getTime();
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
 const getDayBounds = (date: Date) => {
   const start = new Date(date);
   start.setHours(0, 0, 0, 0);
@@ -54,11 +64,83 @@ export const doctorScheduleService = {
   },
 
   async getSchedulesByDoctor(doctorId: string): Promise<DoctorDaySchedule[]> {
-    const q = query(collection(db, SCHEDULE_COLLECTION), where('doctorId', '==', doctorId), limit(31));
+    const q = query(collection(db, SCHEDULE_COLLECTION), where('doctorId', '==', doctorId));
     const snap = await getDocs(q);
     return snap.docs
       .map(d => ({ id: d.id, ...(d.data() as any) } as DoctorDaySchedule))
       .sort((a, b) => a.date.localeCompare(b.date));
+  },
+
+  /** Resolves dated exceptions against the doctor's latest permanent weekly rules. */
+  async getEffectiveSchedulesByDoctorAndDateRange(
+    doctorId: string,
+    startDate: Date,
+    endDate: Date
+  ): Promise<DoctorDaySchedule[]> {
+    const start = new Date(startDate);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(endDate);
+    end.setHours(0, 0, 0, 0);
+    const firstKey = formatDateKey(start);
+    const lastKey = formatDateKey(end);
+
+    const [exceptionSnapshot, doctorSnapshot] = await Promise.all([
+      getDocs(query(
+        collection(db, SCHEDULE_COLLECTION),
+        where('doctorId', '==', doctorId),
+        where('date', '>=', firstKey),
+        where('date', '<=', lastKey)
+      )),
+      getDoc(doc(db, 'users', doctorId))
+    ]);
+
+    const exceptionsByDate = new Map<string, DoctorDaySchedule[]>();
+    exceptionSnapshot.docs.forEach(snapshot => {
+      const schedule = { id: snapshot.id, ...(snapshot.data() as any) } as DoctorDaySchedule;
+      const list = exceptionsByDate.get(schedule.date) || [];
+      list.push(schedule);
+      exceptionsByDate.set(schedule.date, list);
+    });
+
+    const doctorData = doctorSnapshot.exists() ? doctorSnapshot.data() : {};
+    const effective: DoctorDaySchedule[] = [];
+    for (const date = new Date(start); date <= end; date.setDate(date.getDate() + 1)) {
+      const dateKey = formatDateKey(date);
+      const rule = doctorData.weeklySchedule?.[date.getDay()];
+      const datedExceptions = exceptionsByDate.get(dateKey) || [];
+      const exception = datedExceptions.reduce<DoctorDaySchedule | undefined>((latest, candidate) => {
+        if (!latest) return candidate;
+        const candidateTime = timestampMillis(candidate.updatedAt) || timestampMillis(candidate.createdAt);
+        const latestTime = timestampMillis(latest.updatedAt) || timestampMillis(latest.createdAt);
+        return candidateTime > latestTime ? candidate : latest;
+      }, undefined);
+
+      const ruleUpdatedAt = timestampMillis(rule?.updatedAt);
+      const exceptionUpdatedAt = exception
+        ? timestampMillis(exception.updatedAt) || timestampMillis(exception.createdAt)
+        : 0;
+
+      // Permanent weekly rules replace older dated schedules; later dated edits remain exceptions.
+      if (exception && (!rule || exceptionUpdatedAt > ruleUpdatedAt)) {
+        effective.push(exception);
+      } else if (rule) {
+        effective.push({
+          id: `weekly-${dateKey}`,
+          doctorId,
+          doctorName: doctorData.name || '',
+          date: dateKey,
+          mode: rule.mode,
+          startTime: rule.startTime,
+          endTime: rule.endTime,
+          maxPatients: rule.maxPatients,
+          createdAt: rule.updatedAt || Timestamp.now(),
+          createdBy: 'system'
+        } as DoctorDaySchedule);
+      } else if (exception) {
+        effective.push(exception);
+      }
+    }
+    return effective;
   },
 
   async getSchedulesByDoctorAndDate(doctorId: string, date: Date): Promise<DoctorDaySchedule[]> {
@@ -93,38 +175,37 @@ export const doctorScheduleService = {
       }
     }
 
-    if (exceptions.length > 0) {
-      const ex = exceptions[0];
-      console.log(`[Schedule] Override diario encontrado: date=${ex.date}, mode=${ex.mode}, startTime=${ex.startTime}, endTime=${ex.endTime}`);
-      return exceptions;
-    }
-
-    console.warn(`[Schedule] No se encontro override diario para doctorId=${doctorId}, date=${dateKey}. Verificando weeklySchedule...`);
-
-    // No exception found, fallback to weekly schedule
     const userDoc = await getDoc(doc(db, 'users', doctorId));
     if (userDoc.exists()) {
       const userData = userDoc.data();
-      if (userData.weeklySchedule) {
-        const dayOfWeek = date.getDay();
-        const rule = userData.weeklySchedule[dayOfWeek];
-        if (rule) {
-          console.log(`[Schedule] Usando weeklySchedule: dayOfWeek=${dayOfWeek}, mode=${rule.mode}, startTime=${rule.startTime}, endTime=${rule.endTime}`);
-          return [{
-            id: `weekly-${dateKey}`,
-            doctorId,
-            doctorName: userData.name || '',
-            date: dateKey,
-            mode: rule.mode,
-            startTime: rule.startTime,
-            endTime: rule.endTime,
-            createdAt: Timestamp.now(),
-            createdBy: 'system'
-          }];
-        }
+      const rule = userData.weeklySchedule?.[date.getDay()];
+      const ruleUpdatedAt = rule?.updatedAt?.toMillis?.() ?? (rule?.updatedAt ? new Date(rule.updatedAt).getTime() : 0);
+      const exception = exceptions[0];
+      const exceptionUpdatedAt = exception
+        ? ((exception.updatedAt as any)?.toMillis?.() ?? (exception.createdAt as any)?.toMillis?.() ?? new Date(exception.updatedAt || exception.createdAt || 0).getTime())
+        : 0;
+
+      // Un patrón permanente reemplaza las excepciones anteriores. Las excepciones
+      // creadas o editadas después del patrón todavía tienen prioridad.
+      if (exception && (!rule || exceptionUpdatedAt > ruleUpdatedAt)) {
+        return exceptions;
       }
-      console.warn(`[Schedule] Doctor ${doctorId} no tiene weeklySchedule configurado para dayOfWeek=${date.getDay()}`);
+      if (rule) {
+        return [{
+          id: `weekly-${dateKey}`,
+          doctorId,
+          doctorName: userData.name || '',
+          date: dateKey,
+          mode: rule.mode,
+          startTime: rule.startTime,
+          endTime: rule.endTime,
+          createdAt: rule.updatedAt || Timestamp.now(),
+          createdBy: 'system'
+        }];
+      }
     }
+
+    if (exceptions.length > 0) return exceptions;
     
     return [];
   },
@@ -141,7 +222,7 @@ export const doctorScheduleService = {
   async updateSchedule(id: string, updates: Partial<DoctorDaySchedule>): Promise<void> {
     const ref = doc(db, SCHEDULE_COLLECTION, id);
     const cleanUpdates = removeUndefined(updates as any);
-    await updateDoc(ref, cleanUpdates);
+    await updateDoc(ref, { ...cleanUpdates, updatedAt: Timestamp.now() });
   },
 
   async deleteSchedule(id: string): Promise<void> {

@@ -35,18 +35,48 @@ service cloud.firestore {
              && obtenerUsuario().isActive == true;
     }
 
+    function puedeCargarResultadosLaboratorio() {
+      return esPersonal() && (tieneRol('admin') || tieneRol('receptionist'));
+    }
+
+    function puedeRevisarResultadosClinicos() {
+      return esPersonal() && (tieneRol('admin') || tieneRol('doctor') || tieneRol('licenciado'));
+    }
+
     // --- REGLAS POR COLECCIÓN ---
 
     // 1. USUARIOS (users)
     match /users/{userId} {
-      allow read: if estaAutenticado();
+      // Los códigos antiguos se ocultan hasta que la migración del servidor los retire.
+      allow read: if estaAutenticado() && (esAdmin() || !resource.data.keys().hasAny(['authorizationCode']));
       allow create, delete: if esAdmin();
-      allow update: if esAdmin() || request.auth.uid == userId;
+      allow update: if esAdmin() || (
+        estaAutenticado()
+        && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'email', 'digitalCertData'])
+      );
     }
 
     // 2. PACIENTES (patients)
     match /patients/{patientId} {
-      allow read, write: if esPersonal();
+      allow read: if esPersonal();
+      // Solo administración y recepción pueden registrar pacientes.
+      allow create: if esPersonal() && (tieneRol('admin') || tieneRol('receptionist'));
+      allow delete: if esPersonal();
+      allow update: if esPersonal() && (
+        // La cajera únicamente puede corregir el código de facturación.
+        (tieneRol('cashier')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['billingCode']))
+        || (
+          !tieneRol('cashier')
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['reportedMedications', 'reportedMedicationsUpdatedAt'])
+            || tieneRol('resident') || esAdmin()
+          )
+        )
+      );
     }
     
     match /patients/{patientId}/files/{fileId} {
@@ -55,14 +85,72 @@ service cloud.firestore {
 
     // 3. CONSULTAS (consultations)
     match /consultations/{consultationId} {
-      allow read, write: if esPersonal();
+      allow read: if esPersonal();
+      allow create, delete: if esPersonal();
+      // Los resultados escaneados solo los carga recepción/admin. Los vistos buenos
+      // de signos vitales y laboratorios los registra el médico/admin.
+      allow update: if esPersonal() && (
+        !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['labResults', 'studyResults', 'reviewedVitals', 'reviewedLabExams', 'reviewedStudyResults'])
+        || (
+          request.resource.data.diff(resource.data).affectedKeys().hasAny(['labResults'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['labResults'])
+          && puedeCargarResultadosLaboratorio()
+        )
+        || (
+          request.resource.data.diff(resource.data).affectedKeys().hasAny(['studyResults'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['studyResults'])
+          && puedeCargarResultadosLaboratorio()
+        )
+        || (
+          request.resource.data.diff(resource.data).affectedKeys().hasAny(['reviewedVitals', 'reviewedLabExams'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reviewedVitals', 'reviewedLabExams'])
+          && puedeRevisarResultadosClinicos()
+        )
+        || (
+          request.resource.data.diff(resource.data).affectedKeys().hasAny(['reviewedStudyResults'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reviewedStudyResults'])
+          && puedeRevisarResultadosClinicos()
+        )
+      );
     }
     
     // 4. NUEVO: CITAS (appointments)
     // Permitimos leer y escribir a todo el personal autorizado.
     // (Recepción crea, Doctor lee, Cajero actualiza)
     match /appointments/{appointmentId} {
-      allow read, write: if esPersonal();
+      allow read: if esPersonal();
+      // Crear o mover una cita debe pasar por la función atómica del servidor.
+      allow create: if false;
+      allow update: if esPersonal()
+        && !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny([
+            'doctorId', 'date', 'endDate', 'duration', 'patientId',
+            'immediateTransfer', 'immediateTransferAt', 'immediateTransferBy',
+            'immediateTransferSpecialty', 'immediateTransferDeadline',
+            'transferAuthorizationCode', 'transferOriginAppointmentId', 'transferAdminUid',
+            'transferFreeConsultation', 'transferFollowUpAppointmentId', 'transferFollowUpCreatedAt',
+            'authorizedBy', 'authorizationCodeUsed',
+          ]);
+      allow delete: if false;
+    }
+
+    // 4b. SESIONES DE AMIGUIS (acompañamiento)
+    match /amiguis_sessions/{sessionId} {
+      allow read: if esAdmin() || (
+        esPersonal()
+        && tieneRol('asistente')
+        && resource.data.assistantId == request.auth.uid
+      );
+      allow create: if esPersonal()
+        && tieneRol('asistente')
+        && request.resource.data.assistantId == request.auth.uid;
+      allow update: if esAdmin() || (
+        esPersonal()
+        && tieneRol('asistente')
+        && resource.data.assistantId == request.auth.uid
+      );
+      allow delete: if esAdmin();
     }
 
     // 5. INVENTARIOS Y CATALOGOS
@@ -120,6 +208,11 @@ service cloud.firestore {
       allow read, write: if esAdmin();
     }
 
+    // Los códigos de autorización de administradores solo se consultan desde Cloud Functions.
+    match /admin_authorization_codes/{adminId} {
+      allow read, write: if false;
+    }
+
     // 9. CONFIGURACIÓN GLOBAL DE HORARIOS DE DOCTOR
     match /doctor_schedule_settings/{docId} {
       allow read: if esPersonal();
@@ -173,6 +266,14 @@ service cloud.firestore {
       allow read, write: if esAdmin();
     }
     match /pharmacy_sales_reports/{reportId}/rows/{rowId} {
+      allow read, write: if esAdmin();
+    }
+
+    // 13.1 REPORTES DE VENTAS DE EXÁMENES DIAGNÓSTICOS
+    match /diagnostic_sales_reports/{reportId} {
+      allow read, write: if esAdmin();
+    }
+    match /diagnostic_sales_reports/{reportId}/rows/{rowId} {
       allow read, write: if esAdmin();
     }
 

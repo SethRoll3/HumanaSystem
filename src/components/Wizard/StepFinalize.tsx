@@ -2,22 +2,30 @@
 import * as React from 'react';
 import { useEffect, useState } from 'react';
 import { useFormContext } from 'react-hook-form';
-import { CheckCircle, Key, UserPlus, AlertCircle, FileText, Save, Loader2, FileKey, XCircle, Trash2, Lock, Eye, EyeOff, Stethoscope, Share2, Pencil, Check } from 'lucide-react';
+import { CheckCircle, Key, UserPlus, AlertCircle, AlertTriangle, FileText, Save, Loader2, FileKey, XCircle, Trash2, Lock, Eye, EyeOff, Stethoscope, Share2, Pencil, Check } from 'lucide-react';
 import { toast } from 'sonner';
 import { getSpecialties } from '../../services/inventoryService.ts';
 import { Specialty, SpecialtyReferral, UserProfile } from '../../types.ts';
 import { motion, AnimatePresence } from 'framer-motion';
+import { arrayUnion, collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
+import { db } from '../../firebase/config.ts';
+import { Consultation } from '../../types.ts';
+import { getUnreadPriorLabExams } from '../../utils/priorLabReview';
 // @ts-ignore
 import forge from 'node-forge';
 
 interface StepFinalizeProps {
-    onFinish: () => void;
+    onFinish: (unreviewedLabKeys: string[]) => void;
     isSaving: boolean;
+    onGoToStep?: (step: number, fieldId?: string) => void;
     currentUser: UserProfile;
     hasUnseenImportantNotices: boolean;
+    requireFollowUp?: boolean;
+    patientId: string;
+    currentConsultationId: string;
 }
 
-export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, currentUser, hasUnseenImportantNotices }) => {
+export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, currentUser, hasUnseenImportantNotices, requireFollowUp = false, onGoToStep, patientId, currentConsultationId }) => {
     const { register, watch, setValue } = useFormContext();
 
     // WATCH ALL FIELDS
@@ -40,11 +48,59 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
     const [selectedSpecialty, setSelectedSpecialty] = useState<string>('');
     const [editingReferralId, setEditingReferralId] = useState<string | null>(null);
     const [confirmedKeys, setConfirmedKeys] = useState<Set<string>>(new Set());
+    const [priorConsultations, setPriorConsultations] = useState<Consultation[]>([]);
+    const [reviewedLabExams, setReviewedLabExams] = useState<string[]>([]);
+    const [currentConsultationDate, setCurrentConsultationDate] = useState<number | undefined>();
+    const [labHistoryLoaded, setLabHistoryLoaded] = useState(false);
+    const [labReviewLoaded, setLabReviewLoaded] = useState(false);
+    const [labReviewError, setLabReviewError] = useState(false);
+    const [reviewingLabKey, setReviewingLabKey] = useState<string | null>(null);
+    const [confirmCloseWithUnreadLabs, setConfirmCloseWithUnreadLabs] = useState(false);
+    const unreadLabExams = getUnreadPriorLabExams(priorConsultations, reviewedLabExams, currentConsultationDate);
+    const unreadLabSignature = unreadLabExams.map(exam => exam.key).sort().join('|');
+
+    useEffect(() => {
+        setPriorConsultations([]);
+        setReviewedLabExams([]);
+        setCurrentConsultationDate(undefined);
+        setLabHistoryLoaded(false);
+        setLabReviewLoaded(false);
+        setLabReviewError(false);
+        const unsubscribeHistory = onSnapshot(query(collection(db, 'consultations'), where('patientId', '==', patientId)), snapshot => {
+            setPriorConsultations(snapshot.docs.filter(item => item.id !== currentConsultationId).map(item => ({ id: item.id, ...item.data() } as Consultation)));
+            setLabHistoryLoaded(true);
+        }, error => { console.error('No se pudieron cargar laboratorios anteriores', error); setLabReviewError(true); });
+        const unsubscribeCurrent = onSnapshot(doc(db, 'consultations', currentConsultationId), snapshot => {
+            setReviewedLabExams((snapshot.data()?.reviewedLabExams as string[] | undefined) || []);
+            setCurrentConsultationDate(Number(snapshot.data()?.date) || undefined);
+            setLabReviewLoaded(true);
+        }, error => { console.error('No se pudo cargar la revisión de laboratorios', error); setLabReviewError(true); });
+        return () => { unsubscribeHistory(); unsubscribeCurrent(); };
+    }, [patientId, currentConsultationId]);
+
+    useEffect(() => { setConfirmCloseWithUnreadLabs(false); }, [unreadLabSignature]);
+
+    const markPriorLabReviewed = async (key: string) => {
+        setReviewingLabKey(key);
+        try {
+            await updateDoc(doc(db, 'consultations', currentConsultationId), { reviewedLabExams: arrayUnion(key) });
+        } catch (error) {
+            console.error('No se pudo marcar el resultado como revisado', error);
+            toast.error('No se pudo guardar la revisión del examen.');
+        } finally { setReviewingLabKey(null); }
+    };
     const isFilled = (value?: string) => typeof value === 'string' && value.trim().length > 0;
-    const areResonanceOrdersComplete = resonanceOrders.length === 0 || resonanceOrders.every((order: any) => !!order.examName?.trim());
-    const areEegOrdersComplete = eegOrders.length === 0 || eegOrders.every((order: any) => !!order.examName?.trim());
+
+    // Campos obligatorios del formulario (no confirmables — bloquean el cierre)
+    const clinicalSummaryText = watch('clinicalSummary');
+    const isClinicalSummaryMissing = !isFilled(clinicalSummaryText);
+    const isDiagnosisMissing = !isFilled(diagnosis);
+    const studyAndTreatmentPlanText = watch('studyAndTreatmentPlan');
+    const isStudyAndTreatmentPlanMissing = !isFilled(studyAndTreatmentPlanText);
+    const areResonanceOrdersComplete = resonanceOrders.length === 0 || resonanceOrders.every((order: any) => !!order.examName?.trim() && !!order.probableDiagnosis?.trim());
+    const areEegOrdersComplete = eegOrders.length === 0 || eegOrders.every((order: any) => !!order.examName?.trim() && !!order.probableDiagnosis?.trim() && !!order.duration?.trim());
     const hasIncompleteOrders = (resonanceOrders.length > 0 && !areResonanceOrdersComplete) || (eegOrders.length > 0 && !areEegOrdersComplete);
-    const isFollowUpMissing = !isFilled(followUpRequestText);
+    const isFollowUpMissing = requireFollowUp && !isFilled(followUpRequestText);
 
     // STATE PARA FIRMA P12
     const [showPasswordModal, setShowPasswordModal] = useState(false);
@@ -63,7 +119,7 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
         if (!diagnosis?.trim()) missing.push('diagnosis');
         const hasPrescriptionContent = (prescription && prescription.length > 0) || (prescriptionNotes && prescriptionNotes.trim().length > 0);
         if (!hasPrescriptionContent) missing.push('prescription');
-        const hasLabs = (referralGroups?.length > 0) || (otherExams?.trim()) || (referralNote?.trim());
+        const hasLabs = (referralGroups?.length > 0) || (otherExams?.trim()) || (referralNote?.trim()) || resonanceOrders.length > 0 || eegOrders.length > 0;
         if (!hasLabs) missing.push('exams');
         if (!specialtyReferrals?.length) missing.push('referrals');
         if (!nursingNotes?.trim()) missing.push('nursing');
@@ -74,7 +130,7 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
         const omissionsMap: { [key: string]: boolean } = {};
         missing.forEach(key => { if (confirmedKeys.has(key)) omissionsMap[key] = true; });
         setValue('omittedFields', omissionsMap);
-    }, [diagnosis, prescription, prescriptionNotes, referralGroups, otherExams, referralNote, nursingNotes, currentSignature, specialtyReferrals, confirmedKeys, setValue]);
+    }, [diagnosis, prescription, prescriptionNotes, referralGroups, otherExams, referralNote, resonanceOrders, eegOrders, nursingNotes, currentSignature, specialtyReferrals, confirmedKeys, setValue]);
 
     const handleConfirmToggle = (key: string) => {
         setConfirmedKeys(prev => {
@@ -86,13 +142,13 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
 
     const getMissingItems = () => {
         const items = [];
-        if (!diagnosis?.trim()) items.push({ key: 'diagnosis', label: 'Sin resumen de consulta' });
+        if (!diagnosis?.trim()) items.push({ key: 'diagnosis', label: 'Sin resumen de consulta', step: 1, fieldId: 'field-diagnosis' });
         const hasPrescriptionContent = (prescription && prescription.length > 0) || (prescriptionNotes && prescriptionNotes.trim().length > 0);
-        if (!hasPrescriptionContent) items.push({ key: 'prescription', label: 'Sin Receta / Tratamiento' });
-        const hasLabs = (referralGroups?.length > 0) || (otherExams?.trim()) || (referralNote?.trim());
-        if (!hasLabs) items.push({ key: 'exams', label: 'Sin Solicitud de Laboratorios' });
-        if (!specialtyReferrals?.length) items.push({ key: 'referrals', label: 'Sin Referencia a Especialistas' });
-        if (!nursingNotes?.trim()) items.push({ key: 'nursing', label: 'Sin Anotaciones para Enfermería' });
+        if (!hasPrescriptionContent) items.push({ key: 'prescription', label: 'Sin Receta / Tratamiento', step: 2, fieldId: 'field-prescription' });
+        const hasLabs = (referralGroups?.length > 0) || (otherExams?.trim()) || (referralNote?.trim()) || resonanceOrders.length > 0 || eegOrders.length > 0;
+        if (!hasLabs) items.push({ key: 'exams', label: 'Sin Solicitud de Laboratorios', step: 3, fieldId: 'field-exams' });
+        if (!specialtyReferrals?.length) items.push({ key: 'referrals', label: 'Sin Referencia a Especialistas', step: 4, fieldId: 'field-referrals' });
+        if (!nursingNotes?.trim()) items.push({ key: 'nursing', label: 'Sin Anotaciones para Enfermería', step: 4, fieldId: 'field-nursing' });
         return items;
     };
 
@@ -181,7 +237,7 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
                     <span className="text-xs text-slate-600">Interno (no se muestra al paciente)</span>
                 </div>
             </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+            <div id="field-referrals" className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
                 <div className="flex items-center gap-2 mb-4 text-slate-800 font-bold"><UserPlus className="w-5 h-5 text-brand-600" /><h4>Referencia a Especialistas</h4></div>
                 <div className="flex flex-col sm:flex-row gap-2 mb-4">
                     <select className="flex-1 rounded-lg border-slate-300 p-2.5 text-sm bg-slate-50 focus:ring-2 focus:ring-brand-500 outline-none text-slate-700" value={selectedSpecialty} onChange={(e) => setSelectedSpecialty(e.target.value)}>
@@ -250,7 +306,7 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
                 )}
             </div>
 
-            <div className="bg-white rounded-xl border border-blue-200 p-6 shadow-sm">
+            <div id="field-nursing" className="bg-white rounded-xl border border-blue-200 p-6 shadow-sm">
                 <div className="flex items-center justify-between mb-4">
                     <div className="flex items-center gap-2 text-slate-800 font-bold">
                         <FileText className="w-5 h-5 text-blue-500" />
@@ -381,16 +437,137 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
                 )}
             </AnimatePresence>
 
-            {missingItems.length > 0 && (
-                <div className="bg-orange-50 border border-orange-200 rounded-xl p-6">
+            {/* Tarea 4: Campos obligatorios faltantes — mostrar antes de las confirmaciones */}
+            {(isClinicalSummaryMissing || isDiagnosisMissing || isStudyAndTreatmentPlanMissing || isFollowUpMissing || hasIncompleteOrders) && (
+                <div className="bg-red-50 border-2 border-red-200 rounded-xl p-5">
+                    <div className="flex items-center gap-2 text-red-800 mb-3 font-bold">
+                        <AlertTriangle className="w-5 h-5" />
+                        <h4>Campos obligatorios pendientes</h4>
+                    </div>
+                    <p className="text-xs text-red-600 mb-3">
+                        Estos campos son obligatorios y deben completarse antes de poder finalizar la consulta.
+                    </p>
+                    <div className="space-y-2">
+                        {isClinicalSummaryMissing && (
+                            <button
+                                type="button"
+                                onClick={() => onGoToStep?.(1, 'field-clinicalSummary')}
+                                className="w-full flex items-center justify-between px-4 py-3 bg-white border-2 border-red-200 rounded-lg hover:bg-red-100 transition-colors"
+                            >
+                                <span className="text-sm font-bold text-red-700">
+                                    Falta: Datos subjetivos y objetivos
+                                </span>
+                                <span className="text-xs font-bold text-red-600 underline">Ir al campo →</span>
+                            </button>
+                        )}
+                        {isDiagnosisMissing && (
+                            <button
+                                type="button"
+                                onClick={() => onGoToStep?.(1, 'field-diagnosis')}
+                                className="w-full flex items-center justify-between px-4 py-3 bg-white border-2 border-red-200 rounded-lg hover:bg-red-100 transition-colors"
+                            >
+                                <span className="text-sm font-bold text-red-700">
+                                    Falta: Diagnóstico
+                                </span>
+                                <span className="text-xs font-bold text-red-600 underline">Ir al campo →</span>
+                            </button>
+                        )}
+                        {isStudyAndTreatmentPlanMissing && (
+                            <button
+                                type="button"
+                                onClick={() => onGoToStep?.(1, 'field-studyAndTreatmentPlan')}
+                                className="w-full flex items-center justify-between px-4 py-3 bg-white border-2 border-red-200 rounded-lg hover:bg-red-100 transition-colors"
+                            >
+                                <span className="text-sm font-bold text-red-700">
+                                    Falta: Plan de estudio y tratamiento
+                                </span>
+                                <span className="text-xs font-bold text-red-600 underline">Ir al campo →</span>
+                            </button>
+                        )}
+                        {isFollowUpMissing && (
+                            <button
+                                type="button"
+                                onClick={() => onGoToStep?.(2, 'follow-up-request-input')}
+                                className="w-full flex items-center justify-between px-4 py-3 bg-white border-2 border-red-200 rounded-lg hover:bg-red-100 transition-colors"
+                            >
+                                <span className="text-sm font-bold text-red-700">
+                                    Falta: Reconsulta / Indicaciones de seguimiento
+                                </span>
+                                <span className="text-xs font-bold text-red-600 underline">Ir al campo →</span>
+                            </button>
+                        )}
+                        {hasIncompleteOrders && (
+                            <button
+                                type="button"
+                                onClick={() => onGoToStep?.(3, 'field-exams')}
+                                className="w-full flex items-center justify-between px-4 py-3 bg-white border-2 border-red-200 rounded-lg hover:bg-red-100 transition-colors"
+                            >
+                                <span className="text-sm font-bold text-red-700">
+                                    Falta: Completar campos de órdenes (Resonancia / EEG)
+                                </span>
+                                <span className="text-xs font-bold text-red-600 underline">Ir al campo →</span>
+                            </button>
+                        )}
+                    </div>
+                </div>
+            )}
+
+            {(missingItems.length > 0 || unreadLabExams.length > 0) && (
+                <div data-required-confirmations className="scroll-mt-4 bg-orange-50 border border-orange-200 rounded-xl p-6">
                     <div className="flex items-center gap-2 text-orange-800 mb-4 font-bold"><AlertCircle className="w-6 h-6" /><h4>Confirmaciones Requeridas</h4></div>
                     <div className="space-y-2">
                         {missingItems.map(item => (
-                            <div key={item.key} onClick={() => handleConfirmToggle(item.key)} className={`p-3 rounded-lg border cursor-pointer flex items-center gap-3 transition ${confirmedKeys.has(item.key) ? 'bg-orange-100 border-orange-300' : 'bg-white border-orange-200'}`}>
-                                <div className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 ${confirmedKeys.has(item.key) ? 'bg-orange-600 border-orange-600' : 'border-orange-300'}`}>{confirmedKeys.has(item.key) && <CheckCircle className="w-3.5 h-3.5 text-white" />}</div>
-                                <span className="text-sm font-medium leading-tight">Confirmo: {item.label}</span>
+                            <div key={item.key} className={`p-3 rounded-lg border flex items-center gap-3 transition ${confirmedKeys.has(item.key) ? 'bg-orange-100 border-orange-300' : 'bg-white border-orange-200'}`}>
+                                <div
+                                    onClick={() => handleConfirmToggle(item.key)}
+                                    className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 cursor-pointer ${confirmedKeys.has(item.key) ? 'bg-orange-600 border-orange-600' : 'border-orange-300'}`}
+                                >{confirmedKeys.has(item.key) && <CheckCircle className="w-3.5 h-3.5 text-white" />}</div>
+                                <span
+                                    onClick={() => handleConfirmToggle(item.key)}
+                                    className="text-sm font-medium leading-tight flex-1 cursor-pointer"
+                                >
+                                    Confirmo: {item.label}
+                                </span>
+                                {/* R1-R3: Ir directo al módulo correspondiente con scroll al campo */}
+                                {onGoToStep && (
+                                    <button
+                                        type="button"
+                                        onClick={(e) => { e.stopPropagation(); onGoToStep(item.step, item.fieldId); }}
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold bg-orange-600 text-white hover:bg-orange-700 transition-colors flex items-center gap-1.5 shrink-0"
+                                    >
+                                        Ir al módulo →
+                                    </button>
+                                )}
                             </div>
                         ))}
+                        {unreadLabExams.length > 0 && (
+                            <div className="mt-4 space-y-3 rounded-xl border border-amber-300 bg-white p-4">
+                                {!confirmCloseWithUnreadLabs ? (
+                                    <>
+                                        <p className="font-bold text-amber-900">Resultados anteriores sin marcar como revisados ({unreadLabExams.length})</p>
+                                        <p className="text-sm text-amber-800">Abra cada resultado y marque su revisión. Si debe cerrar ahora, confirme expresamente que quedan pendientes.</p>
+                                        {unreadLabExams.map(exam => {
+                                            const consultation = priorConsultations.find(item => item.id === exam.consultationId);
+                                            const files = (consultation?.labResults || []).filter(file => file.examName?.trim() === exam.name);
+                                            return <div key={exam.key} className="rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-2">
+                                                <p className="text-sm font-semibold text-slate-800">{exam.name} · consulta del {new Date(exam.consultationDate).toLocaleDateString('es-GT', { timeZone: 'America/Guatemala' })}</p>
+                                                <div className="flex flex-wrap gap-3">{files.map((file, index) => <a key={`${file.url}-${index}`} href={file.url} target="_blank" rel="noopener noreferrer" className="text-sm font-semibold text-sky-800 underline break-all">Ver resultado: {file.name}</a>)}</div>
+                                                <button type="button" disabled={reviewingLabKey === exam.key} onClick={() => markPriorLabReviewed(exam.key)} className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-sm font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50">Marcar como revisado</button>
+                                            </div>;
+                                        })}
+                                    </>
+                                ) : (
+                                    <div className="flex items-center gap-2 text-emerald-700">
+                                        <CheckCircle className="w-5 h-5" />
+                                        <p className="text-sm font-semibold">Confirmado: los {unreadLabExams.length} resultados pendientes quedarán registrados como no revisados.</p>
+                                    </div>
+                                )}
+                                <label className="flex items-start gap-2 rounded-lg border border-orange-300 bg-orange-50 p-3 text-sm font-semibold text-orange-900">
+                                    <input type="checkbox" checked={confirmCloseWithUnreadLabs} onChange={event => setConfirmCloseWithUnreadLabs(event.target.checked)} className="mt-1" />
+                                    Confirmo que cerraré esta consulta con estos resultados aún sin revisar. Permanecerán registrados como pendientes.
+                                </label>
+                            </div>
+                        )}
                     </div>
                 </div>
             )}
@@ -398,20 +575,51 @@ export const StepFinalize: React.FC<StepFinalizeProps> = ({ onFinish, isSaving, 
             <div className="pt-8 border-t flex flex-col items-center">
                 <button
                     type="button"
-                    onClick={onFinish}
-                    disabled={!isReadyToFinish || isSaving || hasUnseenImportantNotices || isFollowUpMissing || hasIncompleteOrders}
+                    onClick={() => onFinish(unreadLabExams.map(exam => exam.key))}
+                    disabled={!isReadyToFinish || isSaving || hasUnseenImportantNotices || isFollowUpMissing || hasIncompleteOrders || !labHistoryLoaded || !labReviewLoaded || labReviewError || (unreadLabExams.length > 0 && !confirmCloseWithUnreadLabs)}
                     className="w-full max-w-md py-4 bg-slate-900 text-white rounded-2xl font-bold text-xl shadow-2xl hover:bg-slate-800 disabled:opacity-30 disabled:cursor-not-allowed flex justify-center items-center gap-3 transition-all transform active:scale-95"
                 >
                     {isSaving ? <Loader2 className="animate-spin w-6 h-6" /> : <Save className="w-6 h-6" />}
                     Finalizar Consulta
                 </button>
                 {!isReadyToFinish && <p className="mt-3 text-orange-600 font-bold text-xs animate-pulse">Confirmar omisiones para finalizar.</p>}
-                {isFollowUpMissing && <p className="mt-1 text-red-600 font-bold text-xs animate-pulse">Debe completar la reconsulta para finalizar.</p>}
-                {hasIncompleteOrders && <p className="mt-1 text-red-600 font-bold text-xs animate-pulse">Complete todos los campos de las órdenes para finalizar.</p>}
-                {hasUnseenImportantNotices && (
-                    <p className="mt-1 text-red-600 font-bold text-xs animate-pulse">
-                        Debe revisar todos los avisos importantes antes de finalizar.
-                    </p>
+                {labReviewError && <p role="alert" className="mt-3 text-sm font-bold text-red-700">No se pudo comprobar la revisión de laboratorios. Vuelva a abrir el cierre de consulta.</p>}
+                {(!labHistoryLoaded || !labReviewLoaded) && !labReviewError && <p role="status" className="mt-3 text-sm text-slate-600">Comprobando laboratorios anteriores…</p>}
+
+                {/* Q1: Campos faltantes con navegación directa */}
+                {(isFollowUpMissing || hasIncompleteOrders || hasUnseenImportantNotices) && (
+                    <div className="mt-3 w-full max-w-md bg-red-50 border-2 border-red-200 rounded-xl p-3">
+                        <p className="text-xs font-bold text-red-700 uppercase tracking-widest mb-2">
+                            Campos pendientes para cerrar la consulta:
+                        </p>
+                        <div className="space-y-1.5">
+                            {isFollowUpMissing && (
+                                <button
+                                    type="button"
+                                    onClick={() => onGoToStep?.(2)}
+                                    className="w-full flex items-center justify-between px-3 py-2 bg-white border border-red-200 rounded-lg hover:bg-red-100 transition-colors"
+                                >
+                                    <span className="text-xs font-bold text-red-700">Falta: Reconsulta / Indicaciones</span>
+                                    {onGoToStep && <span className="text-[10px] font-bold text-red-600 underline">Ir a Receta →</span>}
+                                </button>
+                            )}
+                            {hasIncompleteOrders && (
+                                <button
+                                    type="button"
+                                    onClick={() => onGoToStep?.(3)}
+                                    className="w-full flex items-center justify-between px-3 py-2 bg-white border border-red-200 rounded-lg hover:bg-red-100 transition-colors"
+                                >
+                                    <span className="text-xs font-bold text-red-700">Falta: Completar campos de órdenes (Resonancia/EEG)</span>
+                                    {onGoToStep && <span className="text-[10px] font-bold text-red-600 underline">Ir a Exámenes →</span>}
+                                </button>
+                            )}
+                            {hasUnseenImportantNotices && (
+                                <div className="w-full flex items-center px-3 py-2 bg-white border border-red-200 rounded-lg">
+                                    <span className="text-xs font-bold text-red-700">Falta: Revisar los avisos importantes (en la cabecera)</span>
+                                </div>
+                            )}
+                        </div>
+                    </div>
                 )}
             </div>
         </motion.div>

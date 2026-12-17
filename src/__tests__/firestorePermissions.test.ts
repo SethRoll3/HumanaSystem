@@ -61,6 +61,13 @@ describe('firestore.rules - Doctors can use the consultation flow', () => {
       expect(block!.rules).toMatch(/allow\s+read[\s\S]*esPersonal/);
     });
 
+    it('reserves changes to the resident medication list for residents and admins', () => {
+      const block = getMatchBlock(FIRESTORE_RULES, '/patients/{patientId}');
+      expect(block).not.toBeNull();
+      expect(block!.rules).toMatch(/reportedMedications/);
+      expect(block!.rules).toMatch(/tieneRol\('resident'\)\s*\|\|\s*esAdmin\(\)/);
+    });
+
     it('has a rule for consultations (read: esPersonal)', () => {
       const block = getMatchBlock(FIRESTORE_RULES, '/consultations/{consultationId}');
       expect(block).not.toBeNull();
@@ -137,14 +144,29 @@ describe('firestore.rules - Doctors can use the consultation flow', () => {
   });
 
   describe('Collections written by doctors', () => {
-    it('doctors can write consultations', () => {
+    it('doctors can create consultations and update ordinary fields', () => {
       const block = getMatchBlock(FIRESTORE_RULES, '/consultations/{consultationId}');
-      expect(block!.rules).toMatch(/allow\s+read,\s*write[\s\S]*esPersonal/);
+      expect(block!.rules).toMatch(/allow\s+create,\s*delete:\s*if\s+esPersonal/);
+      expect(block!.rules).toMatch(/allow\s+update:\s*if\s+esPersonal/);
+      expect(block!.rules).toMatch(/hasAny\(\['labResults',\s*'studyResults',\s*'reviewedVitals',\s*'reviewedLabExams',\s*'reviewedStudyResults'\]\)/);
     });
 
-    it('doctors can write appointments', () => {
+    it('only reception/admin can add lab results and only clinicians/admin can mark reviews', () => {
+      const block = getMatchBlock(FIRESTORE_RULES, '/consultations/{consultationId}');
+      expect(block!.rules).toMatch(/hasOnly\(\['labResults'\]\)[\s\S]*puedeCargarResultadosLaboratorio\(\)/);
+      expect(block!.rules).toMatch(/hasOnly\(\['studyResults'\]\)[\s\S]*puedeCargarResultadosLaboratorio\(\)/);
+      expect(block!.rules).toMatch(/hasOnly\(\['reviewedVitals',\s*'reviewedLabExams'\]\)[\s\S]*puedeRevisarResultadosClinicos\(\)/);
+      expect(block!.rules).toMatch(/hasOnly\(\['reviewedStudyResults'\]\)[\s\S]*puedeRevisarResultadosClinicos\(\)/);
+    });
+
+    it('doctors can read appointments and update non-scheduling fields only', () => {
       const block = getMatchBlock(FIRESTORE_RULES, '/appointments/{appointmentId}');
-      expect(block!.rules).toMatch(/allow\s+read,\s*write[\s\S]*esPersonal/);
+      expect(block!.rules).toMatch(/allow\s+read:\s*if\s+esPersonal/);
+      expect(block!.rules).toMatch(/allow\s+create:\s*if\s+false/);
+      expect(block!.rules).toMatch(/allow\s+update:\s*if\s+esPersonal/);
+      expect(block!.rules).toMatch(/hasAny\(\[[\s\S]*'patientId',[\s\S]*'transferFollowUpAppointmentId'/);
+      expect(block!.rules).toMatch(/allow\s+delete:\s*if\s+false/);
+      expect(block!.rules).toMatch(/'immediateTransfer',\s*'immediateTransferAt',[\s\S]*'transferAuthorizationCode',[\s\S]*'authorizationCodeUsed'/);
     });
 
     it('doctors can write external_medicines (for StepExams autosave)', () => {
@@ -172,12 +194,14 @@ describe('firestore.rules - Doctors can use the consultation flow', () => {
       const block = getMatchBlock(FIRESTORE_RULES, '/users/{userId}');
       expect(block).not.toBeNull();
       // The rule uses "allow update:" with the condition (esAdmin() with parens)
-      expect(block!.rules).toMatch(/esAdmin\(\)\s*\|\|\s*request\.auth\.uid\s*==\s*userId/);
+      expect(block!.rules).toMatch(/esAdmin\(\)\s*\|\|\s*\([\s\S]*request\.auth\.uid\s*==\s*userId[\s\S]*hasOnly\(\['name',\s*'email',\s*'digitalCertData'\]\)/);
+      expect(block!.rules).not.toMatch(/allow\s+update:\s*if\s+esAdmin\(\)\s*\|\|\s*request\.auth\.uid\s*==\s*userId\s*;/);
     });
 
     it('doctors can read the users collection', () => {
       const block = getMatchBlock(FIRESTORE_RULES, '/users/{userId}');
       expect(block!.rules).toMatch(/allow\s+read[\s\S]*estaAutenticado/);
+      expect(block!.rules).toMatch(/esAdmin\(\)\s*\|\|\s*!resource\.data\.keys\(\)\.hasAny\(\['authorizationCode'\]\)/);
     });
   });
 });
@@ -197,6 +221,29 @@ describe('firestore.rules - Critical security checks', () => {
   it('system_settings is admin only', () => {
     const block = getMatchBlock(FIRESTORE_RULES, '/system_settings/{docId}');
     expect(block!.rules).toMatch(/allow\s+read,\s*write[\s\S]*esAdmin/);
+  });
+
+  it('diagnostic sales reports and their rows are admin only', () => {
+    const report = getMatchBlock(FIRESTORE_RULES, '/diagnostic_sales_reports/{reportId}');
+    const rows = getMatchBlock(FIRESTORE_RULES, '/diagnostic_sales_reports/{reportId}/rows/{rowId}');
+    expect(report).not.toBeNull();
+    expect(rows).not.toBeNull();
+    expect(report!.rules).toMatch(/allow\s+read,\s*write:\s*if\s+esAdmin\(\)/);
+    expect(rows!.rules).toMatch(/allow\s+read,\s*write:\s*if\s+esAdmin\(\)/);
+  });
+
+  it('amiguis_sessions restricts assistants to their own sessions and lets admins see all', () => {
+    const block = getMatchBlock(FIRESTORE_RULES, '/amiguis_sessions/{sessionId}');
+    expect(block).not.toBeNull();
+    expect(block!.rules).toMatch(/allow\s+read:[\s\S]*esAdmin\(\)[\s\S]*tieneRol\('asistente'\)[\s\S]*assistantId\s*==\s*request\.auth\.uid/);
+    expect(block!.rules).toMatch(/allow\s+create:[\s\S]*tieneRol\('asistente'\)[\s\S]*assistantId\s*==\s*request\.auth\.uid/);
+    expect(block!.rules).toMatch(/allow\s+update:[\s\S]*esAdmin\(\)/);
+  });
+
+  it('admin authorization codes cannot be read or written from clients', () => {
+    const block = getMatchBlock(FIRESTORE_RULES, '/admin_authorization_codes/{adminId}');
+    expect(block).not.toBeNull();
+    expect(block!.rules).toMatch(/allow\s+read,\s*write:\s*if\s+false/);
   });
 
   it('rules_version is declared as 2', () => {
@@ -232,10 +279,18 @@ describe('storage.rules - Doctors can read their P12 certificate', () => {
     expect(block!.rules).toMatch(/request\.auth\.uid\s*==\s*userId/);
   });
 
-  it('pharmacy_reports path is accessible by any authenticated user (admin uploads, staff reads)', () => {
+  it('pharmacy_reports path is restricted to active admins', () => {
     const block = getMatchBlock(STORAGE_RULES, '/pharmacy_reports/{reportId}/{fileName}');
     expect(block).not.toBeNull();
-    expect(block!.rules).toMatch(/allow\s+read,\s*write[\s\S]*request\.auth\s*!=\s*null/);
+    expect(block!.rules).toMatch(/allow\s+read,\s*write[\s\S]*isActiveAdmin\(\)/);
+    expect(STORAGE_RULES).toMatch(/function\s+isActiveAdmin\(\)[\s\S]*isActive\s*==\s*true[\s\S]*role\s*==\s*['"]admin['"]/);
+  });
+
+  it('clinical lab-result reads require an active user and writes require admin/reception', () => {
+    const block = getMatchBlock(STORAGE_RULES, '/patients/{patientId}/lab-results/{consultationId}/{fileName}');
+    expect(block).not.toBeNull();
+    expect(block!.rules).toMatch(/allow\s+read:[\s\S]*isActive\s*==\s*true/);
+    expect(block!.rules).toMatch(/allow\s+create:[\s\S]*canUploadLabResults\(\)/);
   });
 
   it('has Firebase Storage service declaration', () => {

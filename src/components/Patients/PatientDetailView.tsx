@@ -1,9 +1,14 @@
 import * as React from 'react';
 import { useMemo, useState } from 'react';
-import { User, Hash, Phone, Mail, Briefcase, Calendar, MapPin, Globe, Building2, Home, Stethoscope, ClipboardList, FileText, Users, ShieldCheck } from 'lucide-react';
+import { User, Hash, Phone, Mail, Briefcase, Calendar, MapPin, Globe, Building2, Home, Stethoscope, ClipboardList, FileText, Users, ShieldCheck, Pill } from 'lucide-react';
 import { Patient, UserProfile } from '../../types.ts';
 import { Cuaderno } from './Cuaderno';
 import { PatientEditModal } from './PatientEditModal';
+import { BillingCodeModal } from './BillingCodeModal';
+import { LabResultsManager } from './LabResultsManager';
+import { PatientStudyResults } from './PatientStudyResults';
+import { describeReportedMedication, getCurrentReportedMedications } from '../../utils/reportedMedications';
+import { ResidentMedicationModal } from '../Resident/ResidentMedicationModal';
 
 interface PatientDetailViewProps {
   patient: Patient;
@@ -91,10 +96,14 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
   onPatientUpdated
 }) => {
   const [showEditModal, setShowEditModal] = useState(false);
+  const [showBillingCodeModal, setShowBillingCodeModal] = useState(false);
+  const [showMedicationsModal, setShowMedicationsModal] = useState(false);
+  const isCashier = currentUser.role === 'cashier';
 
   const addressValue = useMemo(() => buildAddress(patient), [patient]);
   const detailItems = useMemo<InfoItem[]>(() => [
     { label: 'Nombre completo', value: formatValue(patient.fullName), icon: User, tone: 'brand' },
+    { label: 'Nombre habitual', value: formatValue(patient.preferredName), icon: User, tone: 'brand' },
     { label: 'DPI', value: formatValue(patient.dpi), icon: Hash, tone: 'slate' },
     { label: 'Código facturación', value: formatValue(patient.billingCode), icon: Hash, tone: 'slate' },
     { label: 'Teléfono', value: formatValue(patient.phone), icon: Phone, tone: 'emerald' },
@@ -129,9 +138,15 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
           <button type="button" onClick={onBack} className="text-xs font-bold text-slate-600 hover:text-slate-900">
             Volver a lista
           </button>
-          <button type="button" onClick={() => setShowEditModal(true)} className="px-4 py-2 text-xs font-bold text-white bg-brand-600 hover:bg-brand-700 rounded-xl">
-            Editar paciente
-          </button>
+          {isCashier ? (
+            <button type="button" onClick={() => setShowBillingCodeModal(true)} className="px-4 py-2 text-xs font-bold text-white bg-brand-600 hover:bg-brand-700 rounded-xl">
+              Editar código de facturación
+            </button>
+          ) : (
+            <button type="button" onClick={() => setShowEditModal(true)} className="px-4 py-2 text-xs font-bold text-white bg-brand-600 hover:bg-brand-700 rounded-xl">
+              Editar paciente
+            </button>
+          )}
         </div>
         <div className="mt-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
           <div className="flex items-center gap-4">
@@ -233,6 +248,21 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
         </div>
       </div>
 
+      <section className="rounded-3xl border border-sky-200 bg-white p-6 shadow-sm" aria-label="Medicamentos referidos por el paciente">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="flex items-center gap-2 text-lg font-bold text-slate-800"><Pill className="h-5 w-5 text-sky-700" /> Medicamentos actuales referidos</h3>
+          {currentUser.role === 'resident' && (
+            <button type="button" onClick={() => setShowMedicationsModal(true)} className="rounded-xl bg-sky-700 px-4 py-2 text-sm font-bold text-white hover:bg-sky-800">Actualizar medicamentos</button>
+          )}
+        </div>
+        <p className="mt-3 whitespace-pre-wrap text-sm text-slate-700">{Array.isArray(patient.reportedMedications)
+          ? getCurrentReportedMedications(patient).length
+            ? getCurrentReportedMedications(patient).map(describeReportedMedication).join('\n')
+            : 'No refiere medicamentos actuales'
+          : formatValue(patient.currentMedications)}</p>
+        <p className="mt-2 text-xs text-slate-500">Registro independiente de las fichas clínicas. El médico debe confirmar la información antes de recetar.</p>
+      </section>
+
       <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-sm">
         <p className="text-sm font-bold text-slate-700 mb-4">Archivos adjuntos</p>
         {patient.historyFiles && patient.historyFiles.length > 0 ? (
@@ -258,18 +288,49 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
         )}
       </div>
 
+      {(currentUser.role === 'receptionist' || currentUser.role === 'admin') && (
+        <LabResultsManager patient={patient} currentUser={currentUser} />
+      )}
+
+      {(currentUser.role === 'doctor' || currentUser.role === 'licenciado') && (
+        <PatientStudyResults patient={patient} />
+      )}
+
       <Cuaderno patient={patient} currentUser={currentUser} />
 
-      <PatientEditModal
-        isOpen={showEditModal}
-        onClose={() => setShowEditModal(false)}
-        patient={patient}
-        currentUser={currentUser}
-        onSaved={(updated) => {
-          setShowEditModal(false);
-          onPatientUpdated(updated);
-        }}
-      />
+      {!isCashier && (
+        <PatientEditModal
+          isOpen={showEditModal}
+          onClose={() => setShowEditModal(false)}
+          patient={patient}
+          currentUser={currentUser}
+          onSaved={(updated) => {
+            setShowEditModal(false);
+            onPatientUpdated(updated);
+          }}
+        />
+      )}
+      {isCashier && (
+        <BillingCodeModal
+          isOpen={showBillingCodeModal}
+          onClose={() => setShowBillingCodeModal(false)}
+          patient={patient}
+          currentUser={currentUser}
+          onSaved={(updated) => {
+            setShowBillingCodeModal(false);
+            onPatientUpdated(updated);
+          }}
+        />
+      )}
+      {currentUser.role === 'resident' && showMedicationsModal && (
+        <ResidentMedicationModal
+          isOpen
+          onClose={() => setShowMedicationsModal(false)}
+          patient={patient}
+          currentUser={currentUser}
+          onSaved={onPatientUpdated}
+        />
+      )}
     </div>
   );
 };

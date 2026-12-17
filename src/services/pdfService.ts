@@ -8,19 +8,33 @@ import { LOGOLARGO_BASE64 } from '../data/assets.ts';
 import { specialtyFormsService } from './specialtyFormsService';
 import { translateSpecialtyLabel } from '../utils/specialtyTranslation';
 import type { SpecialtyFormDefinition } from '../components/Wizard/SpecialtyForms/types';
+import {
+    PDF_FONT,
+    PDF_COLORS,
+    PDF_LAYOUT,
+    createTemplatePdf,
+    drawTemplate,
+    installTemplatePageHook,
+    autoTableWithTemplate,
+    drawNotesBox,
+    drawParagraph,
+    drawSectionTitle,
+    drawSignatureBlock,
+    formatLongDate,
+    getConsultationDate,
+} from './pdf/pdfTemplate';
 
 
-// --- CONFIGURACIÓN DE COLORES (PROFESSIONAL WARM NEUTRAL) ---
-// Paleta Neutra Cálida: Gris Carbón + Bronce Suave. Sin tonos morados/azules.
+// --- CONFIGURACIÓN DE COLORES (PLANTILLA PDF HUMANA) ---
 const COLORS: Record<string, [number, number, number]> = {
-    PRIMARY: [51, 51, 51],      // #333333 - Gris Carbón Neutro (Elegante)
-    ACCENT: [166, 124, 82],     // #A67C52 - Bronce/Cafe Suave (Cálido y Profesional)
-    HEADER_BG: [255, 253, 250], // #FFFDFA - Blanco Crema (Muy sutil)
-    TEXT_DARK: [30, 30, 30],    // #1E1E1E - Casi Negro
-    TEXT_GRAY: [100, 100, 100], // #646464 - Gris Medio
-    BG_LIGHT: [250, 248, 245],  // #FAF8F5 - Fondo Cálido Muy Claro
-    BORDER: [220, 215, 210],    // #DCD7D2 - Borde Cálido Grisáceo
-    WATERMARK: [166, 124, 82]   // Mismo bronce para marca de agua
+    PRIMARY: PDF_COLORS.purple,
+    ACCENT: PDF_COLORS.purpleMedium,
+    HEADER_BG: [255, 255, 255],
+    TEXT_DARK: PDF_COLORS.text,
+    TEXT_GRAY: PDF_COLORS.gray,
+    BG_LIGHT: PDF_COLORS.purpleLight,
+    BORDER: PDF_COLORS.border,
+    WATERMARK: PDF_COLORS.purpleLight
 };
 
 const resolveFichaLabel = (
@@ -156,7 +170,7 @@ const drawHeader = (doc: any, doctor: UserProfile, consultation: Consultation) =
             doc.addImage(LOGO_BASE64, 'PNG', 14, 8, 22, 22);
             doc.setFontSize(16);
             doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
-            doc.setFont("helvetica", "bold");
+            doc.setFont(PDF_FONT, "bold");
             doc.text("Asociación Humana", 42, 20);
         } catch(e) {}
     }
@@ -194,7 +208,7 @@ const drawHeader = (doc: any, doctor: UserProfile, consultation: Consultation) =
 
     doc.setFontSize(9);
     doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
-    doc.setFont("helvetica", "normal");
+    doc.setFont(PDF_FONT, "normal");
     
     // Alineado a la derecha con un diseño más limpio
     doc.text(guateDate, 196, 18, { align: 'right' });
@@ -214,7 +228,7 @@ const drawPatientInfo = (doc: any, patient: Patient, consultation: Consultation)
     
     doc.setFontSize(10);
     doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
-    doc.setFont("helvetica", "bold");
+    doc.setFont(PDF_FONT, "bold");
     
     // Columna 1
     doc.text("PACIENTE:", 14, startY);
@@ -226,7 +240,7 @@ const drawPatientInfo = (doc: any, patient: Patient, consultation: Consultation)
     // Valores
     doc.setFontSize(10);
     doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
-    doc.setFont("helvetica", "normal");
+    doc.setFont(PDF_FONT, "normal");
 
     // Enable maxWidth so extremely long names don't overlap into EDAD
     doc.text(patient.fullName.toUpperCase(), 35, startY, { maxWidth: 95 });
@@ -265,12 +279,12 @@ const drawSignature = async (doc: any, currentY: number, doctor: UserProfile, co
         doc.roundedRect(60, signatureY, 90, 28, 1, 1);
         
         doc.setFontSize(7);
-        doc.setFont("helvetica", "bold");
+        doc.setFont(PDF_FONT, "bold");
         doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
         doc.text("FIRMADO DIGITALMENTE", 105, signatureY + 5, { align: 'center' });
         
         doc.setFontSize(7);
-        doc.setFont("helvetica", "normal");
+        doc.setFont(PDF_FONT, "normal");
         doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
         
         doc.text(`Dr(a). ${sig.signerName || doctor.name}`, 105, signatureY + 10, { align: 'center' });
@@ -287,12 +301,12 @@ const drawSignature = async (doc: any, currentY: number, doctor: UserProfile, co
       doc.line(70, signatureY + 15, 140, signatureY + 15);
       
       doc.setFontSize(10); 
-      doc.setFont("helvetica", "bold");
+      doc.setFont(PDF_FONT, "bold");
       doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
       doc.text("Dr(a). " + doctor.name, 105, signatureY + 20, { align: 'center' });
       
       doc.setFontSize(9); 
-      doc.setFont("helvetica", "normal");
+      doc.setFont(PDF_FONT, "normal");
       doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
       const specialtiesList = Array.isArray(doctor.specialties) && doctor.specialties.length > 0
         ? doctor.specialties
@@ -323,34 +337,31 @@ export const generateNursingPDF = async (
 ) => {
     try {
         const { jsPDF, autoTable } = await loadPdfLibs();
-        const pdfDoc = new jsPDF(); 
-        
-        drawWatermark(pdfDoc);
-        drawHeader(pdfDoc, doctor, consultation); 
-        drawPatientInfo(pdfDoc, patient, consultation);
+        const pdfDoc = createTemplatePdf(jsPDF);
 
-        let currentY = 70;
+        const template = {
+            titleLines: ['Reporte de', 'consulta'],
+            patient,
+            consultation,
+            doctor,
+        };
+        installTemplatePageHook(pdfDoc, template);
+        const table = (options: any) => autoTableWithTemplate(pdfDoc, autoTable, options, template);
 
-        // Título Principal
-        pdfDoc.setFontSize(14);
-        pdfDoc.setFont("helvetica", "bold");
-        pdfDoc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
-        pdfDoc.text("REPORTE DE CONSULTA", 14, currentY); 
-        
-        // Subtítulo Tipo de Consulta
-        pdfDoc.setFontSize(10);
-        pdfDoc.setFont("helvetica", "normal");
+        let currentY = drawTemplate(pdfDoc, template);
+
+        const typeStr = consultation.consultationType || 'Consulta General';
+        pdfDoc.setFont(PDF_FONT, 'normal');
+        pdfDoc.setFontSize(9);
         pdfDoc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
-        const typeStr = consultation.consultationType || "Consulta General";
-        pdfDoc.text(typeStr.toUpperCase(), 196, currentY, { align: 'right' });
-
-        currentY += 10;
+        pdfDoc.text(`Tipo de consulta: ${typeStr}`, 14, currentY);
+        currentY += 7;
 
         // --- 1. DIAGNÓSTICO (Full Width) ---
         const diagnosisText = consultation.diagnosis || "Sin diagnóstico registrado.";
         
         if (autoTable) {
-            autoTable(pdfDoc, {
+            table({
                 startY: currentY,
                 head: [['DIAGNÓSTICO MÉDICO']],
                 body: [[diagnosisText]],
@@ -417,7 +428,7 @@ export const generateNursingPDF = async (
         }
 
         if (autoTable) {
-            autoTable(pdfDoc, {
+            table({
                 startY: currentY,
                 head: [['TRATAMIENTO / RECETA', 'LABORATORIOS / ESTUDIOS']],
                 body: combinedBody,
@@ -438,8 +449,8 @@ export const generateNursingPDF = async (
                     halign: 'center'
                 },
                 columnStyles: {
-                    0: { cellWidth: 91 },
-                    1: { cellWidth: 91 }
+                    0: { cellWidth: 93.95 },
+                    1: { cellWidth: 93.95 }
                 },
                 margin: { left: 14, right: 14 }
             });
@@ -455,14 +466,14 @@ export const generateNursingPDF = async (
             ]);
 
             if (autoTable) {
-                autoTable(pdfDoc, {
+                table({
                     startY: currentY,
                     head: [['REFERENCIA A ESPECIALIDAD', 'MOTIVO / NOTA']],
                     body: referralRows,
                     theme: 'grid',
                     styles: { fontSize: 10, cellPadding: 4, textColor: COLORS.TEXT_DARK, lineColor: COLORS.BORDER, lineWidth: 0.1 },
                     headStyles: { fillColor: COLORS.PRIMARY, textColor: [255, 255, 255], fontSize: 11, fontStyle: 'bold' },
-                    columnStyles: { 0: { cellWidth: 75, fontStyle: 'bold', fontSize: 11, textColor: [157, 23, 77] }, 1: { cellWidth: 107 } },
+                    columnStyles: { 0: { cellWidth: 80, fontStyle: 'bold', fontSize: 11, textColor: PDF_COLORS.purple }, 1: { cellWidth: 107.9 } },
                     margin: { left: 14, right: 14 }
                 });
                 // @ts-ignore
@@ -473,12 +484,12 @@ export const generateNursingPDF = async (
         // --- 5. AVISOS IMPORTANTES (Si existen) ---
         if (consultation.importantNotices) {
              if (autoTable) {
-                autoTable(pdfDoc, {
+                table({
                     startY: currentY,
                     head: [['AVISOS IMPORTANTES / ALARMAS']],
                     body: [[consultation.importantNotices]],
                     theme: 'plain',
-                    styles: { fontSize: 10, cellPadding: 2, textColor: [200, 50, 50] }, // Rojo oscuro para resaltar importancia
+                    styles: { fontSize: 10, cellPadding: 2, textColor: PDF_COLORS.danger }, // Rojo oscuro para resaltar importancia
                     headStyles: { fillColor: COLORS.BG_LIGHT, textColor: COLORS.PRIMARY, fontSize: 10, fontStyle: 'bold' },
                     margin: { left: 14, right: 14 }
                 });
@@ -490,7 +501,7 @@ export const generateNursingPDF = async (
         // --- 6. SALUD MENTAL / OBSERVACIONES (Si existen) ---
         if (consultation.mentalHealthObservation) {
             if (autoTable) {
-                autoTable(pdfDoc, {
+                table({
                     startY: currentY,
                     head: [['OBSERVACIONES DE SALUD MENTAL / PSICOLOGÍA']],
                     body: [[consultation.mentalHealthObservation]],
@@ -508,7 +519,7 @@ export const generateNursingPDF = async (
         const notesText = consultation.followUpText || "Sin indicaciones adicionales.";
 
         if (autoTable) {
-            autoTable(pdfDoc, {
+            table({
                 startY: currentY,
                 head: [['INDICACIONES DE ENFERMERÍA / PLAN DE SEGUIMIENTO']],
                 body: [[notesText]],
@@ -527,7 +538,7 @@ export const generateNursingPDF = async (
             currentY = pdfDoc.lastAutoTable.finalY + 15;
         }
 
-        await drawSignature(pdfDoc, currentY, doctor, consultation);
+        await drawSignatureBlock(pdfDoc, doctor, consultation, currentY, template);
 
         return handlePdfOutput(pdfDoc, `ReporteConsulta_${patient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`, action);
 
@@ -548,24 +559,22 @@ export const generateFullFichaPDF = async (
 ) => {
     try {
         const { jsPDF, autoTable } = await loadPdfLibs();
-        const pdfDoc = new jsPDF();
+        const pdfDoc = createTemplatePdf(jsPDF);
 
-        drawWatermark(pdfDoc);
-        drawHeader(pdfDoc, doctor, consultation);
-        drawPatientInfo(pdfDoc, patient, consultation);
+        const template = {
+            titleLines: ['Ficha', 'clínica'],
+            patient,
+            consultation,
+            doctor,
+        };
+        installTemplatePageHook(pdfDoc, template);
+        const table = (options: any) => autoTableWithTemplate(pdfDoc, autoTable, options, template);
 
-        let currentY = 70;
-
-        // Título
-        pdfDoc.setFontSize(14);
-        pdfDoc.setFont("helvetica", "bold");
-        pdfDoc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
-        pdfDoc.text("FICHA CLÍNICA", 14, currentY);
-        currentY += 10;
+        let currentY = drawTemplate(pdfDoc, template);
 
         // 1. Diagnóstico
         const diagnosisText = consultation.diagnosis || "Sin diagnóstico registrado.";
-        autoTable(pdfDoc, {
+        table({
             startY: currentY,
             head: [['DIAGNÓSTICO PRINCIPAL']],
             body: [[diagnosisText]],
@@ -635,9 +644,9 @@ export const generateFullFichaPDF = async (
                 rows.push(row);
             }
 
-            autoTable(pdfDoc, {
+            table({
                 startY: currentY,
-                head: [['DATOS CLÍNICOS', '']], // Header spans
+                head: [[{ content: 'DATOS CLÍNICOS', colSpan: 2 }]],
                 body: rows,
                 theme: 'plain',
                 styles: { 
@@ -654,8 +663,8 @@ export const generateFullFichaPDF = async (
                     fontStyle: 'bold' 
                 },
                 columnStyles: {
-                    0: { cellWidth: 91 },
-                    1: { cellWidth: 91 }
+                    0: { cellWidth: 93.95 },
+                    1: { cellWidth: 93.95 }
                 },
                 margin: { left: 14, right: 14 }
             });
@@ -663,7 +672,7 @@ export const generateFullFichaPDF = async (
             currentY = pdfDoc.lastAutoTable.finalY + 8;
         }
 
-        await drawSignature(pdfDoc, currentY, doctor, consultation);
+        await drawSignatureBlock(pdfDoc, doctor, consultation, currentY, template);
 
         return handlePdfOutput(
             pdfDoc,
@@ -687,86 +696,89 @@ export const generatePrescriptionPDF = async (
 ) => {
   try {
     const { jsPDF, autoTable } = await loadPdfLibs();
-    const doc = new jsPDF();
-    
-    drawWatermark(doc);
-    drawHeader(doc, doctor, consultation); 
-    drawPatientInfo(doc, patient, consultation);
+    const doc = createTemplatePdf(jsPDF);
 
-    let currentY = 75; 
+    const template = {
+      titleLines: ['Receta', 'médica No.'],
+      prescriptionNumber: consultation.prescriptionNumber || 'Pendiente',
+      patient,
+      consultation,
+      doctor,
+    };
+    installTemplatePageHook(doc, template);
+    const table = (options: any) => autoTableWithTemplate(doc, autoTable, options, template);
 
-    doc.setFontSize(16); 
-    doc.setFont("helvetica", "bold");
-    doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
-    doc.text("RECETA MÉDICA", 105, currentY, { align: 'center' });
-    doc.setFontSize(11);
-    doc.setFont("helvetica", "bold");
-    doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
-    doc.text(`No. ${consultation.prescriptionNumber || 'Pendiente'}`, 14, currentY);
-    currentY += 12;
+    let currentY = drawTemplate(doc, template);
 
-    doc.setFontSize(10);
-    doc.setFont("helvetica", "normal");
+    doc.setFont(PDF_FONT, 'normal');
+    doc.setFontSize(9);
     doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
     if (consultation.followUpEstimatedDate) {
         const followUpDateText = new Date(consultation.followUpEstimatedDate).toLocaleDateString('es-GT');
         const followUpLabel = `Próximo control (fecha aproximada): ${followUpDateText}${consultation.followUpDays ? ` (aprox. ${consultation.followUpDays} días)` : ''}`;
         doc.text(followUpLabel, 14, currentY);
-        currentY += 8;
+        currentY += 7;
     }
 
     // Helper to render a prescription items table
     const renderPrescriptionTable = (items: any[], startY: number): number => {
         if (!items || items.length === 0 || !autoTable) return startY;
         const tableBody = items.map(item => {
-            let qtyDisplay = item.quantity.toString();
+            let qtyDisplay = String(item.quantity ?? '');
             if (item.units_per_box && item.units_per_box > 1) {
                 const boxes = item.quantity / item.units_per_box;
                 qtyDisplay = boxes >= 1
-                    ? (boxes % 1 === 0 ? `${boxes} Cajas` : `${boxes.toFixed(1)} Cajas`)
+                    ? (boxes % 1 === 0 ? `${boxes} ${boxes === 1 ? 'Caja' : 'Cajas'}` : `${boxes.toFixed(1)} Cajas`)
                     : `${item.quantity} Unid.`;
             } else {
-                qtyDisplay = `${item.quantity} Unid.`;
+                qtyDisplay = `${item.quantity ?? ''} Unid.`;
             }
-            return [item.name, qtyDisplay, item.dosage];
+            return [item.name || '', qtyDisplay, item.dosage || ''];
         });
-        autoTable(doc, {
+        table({
             startY,
             head: [['MEDICAMENTO', 'CANTIDAD', 'INDICACIONES / DOSIS']],
             body: tableBody,
             theme: 'striped',
             margin: { left: 14, right: 14 },
-            tableWidth: 182,
-            styles: { fontSize: 10, cellPadding: 6, textColor: COLORS.TEXT_DARK, valign: 'middle' },
-            headStyles: { fillColor: [226, 232, 240], textColor: COLORS.PRIMARY, fontStyle: 'bold', fontSize: 9, halign: 'left', cellPadding: 8 },
-            columnStyles: { 0: { cellWidth: 60, fontStyle: 'bold' }, 1: { cellWidth: 40, halign: 'center' }, 2: { cellWidth: 82 } },
+            styles: {
+                fontSize: 9.5,
+                cellPadding: 4.5,
+                textColor: COLORS.TEXT_DARK,
+                valign: 'middle',
+                lineColor: COLORS.BORDER,
+                lineWidth: 0.1
+            },
+            headStyles: {
+                fillColor: COLORS.PRIMARY,
+                textColor: [255, 255, 255],
+                fontStyle: 'bold',
+                fontSize: 9,
+                halign: 'left',
+                cellPadding: 5
+            },
+            columnStyles: {
+                0: { cellWidth: 68, fontStyle: 'bold' },
+                1: { cellWidth: 35, halign: 'center' },
+                2: { cellWidth: 84.9 }
+            },
             alternateRowStyles: { fillColor: COLORS.BG_LIGHT }
         });
         // @ts-ignore
         return (doc.lastAutoTable?.finalY || startY) + 10;
     };
 
-    // Helper to draw header + patient info + title on current page
+    // Helper to start a new templated page for each recipe group.
     const drawRecipeHeader = () => {
-        drawWatermark(doc);
-        drawHeader(doc, doctor, consultation);
-        drawPatientInfo(doc, patient, consultation);
-        doc.setFontSize(16);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
-        doc.text("RECETA MÉDICA", 105, 75, { align: 'center' });
-        doc.setFontSize(11);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
-        doc.text(`No. ${consultation.prescriptionNumber || 'Pendiente'}`, 14, 75);
-        let y = 87;
-        doc.setFontSize(10);
-        doc.setFont("helvetica", "normal");
+        doc.addPage();
+        const y = PDF_LAYOUT.contentTop;
+        doc.setFont(PDF_FONT, 'normal');
+        doc.setFontSize(9);
         doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
         if (consultation.followUpEstimatedDate) {
             const followUpDateText = new Date(consultation.followUpEstimatedDate).toLocaleDateString('es-GT');
             doc.text(`Próximo control (fecha aproximada): ${followUpDateText}${consultation.followUpDays ? ` (aprox. ${consultation.followUpDays} días)` : ''}`, 14, y);
-            y += 8;
+            return y + 7;
         }
         return y;
     };
@@ -779,91 +791,48 @@ export const generatePrescriptionPDF = async (
         const activeGroups = groups.filter(g => g.items && g.items.length > 0);
         for (let i = 0; i < activeGroups.length; i++) {
             const group = activeGroups[i];
-            // New page for each group after the first
             if (i > 0) {
-                doc.addPage();
+                currentY = drawRecipeHeader();
             }
-            // Draw header/patient/title on every page
-            currentY = drawRecipeHeader();
-            // Group title
             if (group.title) {
-                doc.setFontSize(11);
-                doc.setFont("helvetica", "bold");
-                doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
-                doc.text(group.title, 14, currentY);
-                currentY += 7;
+                currentY = drawSectionTitle(doc, group.title, currentY);
             }
-            // Table
             currentY = renderPrescriptionTable(group.items, currentY);
-            // Group notes
             if (group.notes && group.notes.trim()) {
-                doc.setFontSize(9);
-                doc.setFont("helvetica", "italic");
-                doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
-                const splitGroupNotes = doc.splitTextToSize(group.notes, 168);
-                doc.text(splitGroupNotes, 14, currentY);
-                currentY += splitGroupNotes.length * 4 + 6;
+                currentY = drawParagraph(doc, group.notes, currentY, template, {
+                    fontSize: 9,
+                    lineHeight: 4.5,
+                    color: COLORS.TEXT_GRAY,
+                    fontStyle: 'italic',
+                });
+                currentY += 6;
             }
-            // Observations box on last page
             if (i === activeGroups.length - 1 && consultation.prescriptionNotes && consultation.prescriptionNotes.trim().length > 0) {
-                const splitNotes = doc.splitTextToSize(consultation.prescriptionNotes, 168);
-                const boxPadding = 6;
-                const titleHeight = 8;
-                const textHeight = splitNotes.length * 5;
-                const boxHeight = titleHeight + textHeight + boxPadding * 2 + 4;
-                const boxX = 14;
-                const boxW = 182;
-                doc.setDrawColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
-                doc.setLineWidth(0.6);
-                doc.rect(boxX, currentY, boxW, boxHeight);
-                doc.setFontSize(9);
-                doc.setFont("helvetica", "bold");
-                doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
-                doc.text("OBSERVACIONES", boxX + boxPadding, currentY + boxPadding + 4);
-                doc.setLineWidth(0.3);
-                doc.line(boxX + boxPadding, currentY + boxPadding + titleHeight, boxX + boxW - boxPadding, currentY + boxPadding + titleHeight);
-                doc.setFontSize(10);
-                doc.setFont("helvetica", "normal");
-                doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
-                doc.text(splitNotes, boxX + boxPadding, currentY + boxPadding + titleHeight + 6);
-                currentY += boxHeight + 10;
+                currentY = drawNotesBox(doc, consultation.prescriptionNotes, currentY, template);
             }
-            // Signature on each page
-            await drawSignature(doc, currentY, doctor, consultation);
+            await drawSignatureBlock(doc, doctor, consultation, currentY, template);
         }
     } else if (consultation.prescription && consultation.prescription.length > 0) {
         currentY = renderPrescriptionTable(consultation.prescription, currentY);
         if (consultation.prescriptionNotes && consultation.prescriptionNotes.trim().length > 0) {
-            const splitNotes = doc.splitTextToSize(consultation.prescriptionNotes, 168);
-            const boxPadding = 6;
-            const titleHeight = 8;
-            const textHeight = splitNotes.length * 5;
-            const boxHeight = titleHeight + textHeight + boxPadding * 2 + 4;
-            const boxX = 14;
-            const boxW = 182;
-            doc.setDrawColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
-            doc.setLineWidth(0.6);
-            doc.rect(boxX, currentY, boxW, boxHeight);
-            doc.setFontSize(9);
-            doc.setFont("helvetica", "bold");
-            doc.setTextColor(COLORS.ACCENT[0], COLORS.ACCENT[1], COLORS.ACCENT[2]);
-            doc.text("OBSERVACIONES", boxX + boxPadding, currentY + boxPadding + 4);
-            doc.setLineWidth(0.3);
-            doc.line(boxX + boxPadding, currentY + boxPadding + titleHeight, boxX + boxW - boxPadding, currentY + boxPadding + titleHeight);
-            doc.setFontSize(10);
-            doc.setFont("helvetica", "normal");
-            doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
-            doc.text(splitNotes, boxX + boxPadding, currentY + boxPadding + titleHeight + 6);
-            currentY += boxHeight + 10;
+            currentY = drawNotesBox(doc, consultation.prescriptionNotes, currentY, template);
         }
-        await drawSignature(doc, currentY, doctor, consultation);
+        await drawSignatureBlock(doc, doctor, consultation, currentY, template);
+    } else {
+        doc.setFont(PDF_FONT, 'normal');
+        doc.setFontSize(10);
+        doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
+        doc.text('Sin medicamentos registrados.', 14, currentY);
+        currentY += 8;
+        await drawSignatureBlock(doc, doctor, consultation, currentY, template);
     }
 
     return handlePdfOutput(doc, `Receta_${patient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`, action);
 
   } catch (error) {
     console.error("PDF Generation Error", error);
-    alert("Error generando receta médica.");
+    if (action !== 'blob') alert("Error generando receta médica.");
+    return null;
   }
 };
 
@@ -878,62 +847,45 @@ export const generateMedicalNotePDF = async (
 ) => {
   try {
     const { jsPDF } = await loadPdfLibs();
-    const doc = new jsPDF();
+    const doc = createTemplatePdf(jsPDF);
 
-    drawWatermark(doc);
-    drawHeader(doc, doctor, consultation);
-    drawPatientInfo(doc, patient, consultation);
+    const template = {
+      titleLines: ['Nota', 'médica'],
+      patient,
+      consultation,
+      doctor,
+    };
+    installTemplatePageHook(doc, template);
 
-    let currentY = 75;
+    let currentY = drawTemplate(doc, template);
 
-    // Title
-    doc.setFontSize(16);
-    doc.setFont("helvetica", "bold");
-    doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
-    doc.text("NOTA MÉDICA", 105, currentY, { align: 'center' });
-    currentY += 12;
-
-    // Date of the consultation (not print date)
-    doc.setFontSize(10);
-    doc.setFont("helvetica", "normal");
+    doc.setFont(PDF_FONT, 'normal');
+    doc.setFontSize(9);
     doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
-    let consultationDate = new Date();
-    if (consultation.date) {
-      if (typeof consultation.date === 'object' && 'toDate' in (consultation.date as any)) {
-        consultationDate = (consultation.date as any).toDate();
-      } else {
-        consultationDate = new Date(consultation.date);
-      }
-    }
-    const dateStr = consultationDate.toLocaleDateString('es-GT', { timeZone: 'America/Guatemala', year: 'numeric', month: 'long', day: 'numeric' });
-    doc.text(`Fecha de consulta: ${dateStr}`, 14, currentY);
-    currentY += 10;
+    doc.text(`Fecha de consulta: ${formatLongDate(getConsultationDate(consultation))}`, 14, currentY);
+    currentY += 7;
 
-    // Content area - draw lines for writing if empty, or render text
     const noteText = consultation.medicalNote || '';
-    const pageHeight = doc.internal.pageSize.height;
-    const contentEndY = pageHeight - 55; // Leave space for signature
 
     if (noteText.trim()) {
-      // Render the note text
-      doc.setFontSize(11);
-      doc.setFont("helvetica", "normal");
-      doc.setTextColor(COLORS.TEXT_DARK[0], COLORS.TEXT_DARK[1], COLORS.TEXT_DARK[2]);
-      const splitText = doc.splitTextToSize(noteText, 182);
-      doc.text(splitText, 14, currentY);
-      currentY += splitText.length * 5 + 10;
+      currentY = drawParagraph(doc, noteText, currentY, template, {
+        fontSize: 10.5,
+        lineHeight: 5.4,
+        color: COLORS.TEXT_DARK,
+      });
+      currentY += 8;
     } else {
-      // Draw ruled lines for handwriting
-      doc.setDrawColor(200, 200, 200);
+      doc.setDrawColor(...COLORS.BORDER);
       doc.setLineWidth(0.2);
+      const contentEndY = PDF_LAYOUT.signature.lineY - 8;
       const lineSpacing = 8;
       for (let y = currentY; y < contentEndY; y += lineSpacing) {
-        doc.line(14, y, 196, y);
+        doc.line(14, y, PDF_LAYOUT.right, y);
       }
-      currentY = contentEndY + 5;
+      currentY = contentEndY;
     }
 
-    await drawSignature(doc, currentY, doctor, consultation);
+    await drawSignatureBlock(doc, doctor, consultation, currentY, template);
 
     return handlePdfOutput(doc, `NotaMedica_${patient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`, action);
   } catch (error) {
@@ -953,20 +905,18 @@ export const generateExamsPDF = async (
 ) => {
     try {
         const { jsPDF, autoTable } = await loadPdfLibs();
-        const doc = new jsPDF();
-        
-        drawWatermark(doc);
-        drawHeader(doc, doctor, consultation);
-        drawPatientInfo(doc, patient, consultation);
+        const doc = createTemplatePdf(jsPDF);
 
-        let currentY = 75;
+        const template = {
+            titleLines: ['Solicitud de', 'laboratorios'],
+            patient,
+            consultation,
+            doctor,
+        };
+        installTemplatePageHook(doc, template);
+        const table = (options: any) => autoTableWithTemplate(doc, autoTable, options, template);
 
-        doc.setFontSize(16); 
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(COLORS.PRIMARY[0], COLORS.PRIMARY[1], COLORS.PRIMARY[2]);
-        doc.text("SOLICITUD DE LABORATORIOS", 105, currentY, { align: 'center' });
-        
-        currentY += 15;
+        let currentY = drawTemplate(doc, template);
 
         const uniqueExams = new Set<string>();
         const shouldIncludeExam = (exam: string) => {
@@ -993,27 +943,30 @@ export const generateExamsPDF = async (
             }
 
             if (autoTable) {
-                autoTable(doc, {
+                table({
                     startY: currentY,
-                    head: [['EXAMEN SOLICITADO', '']],
+                    head: [[{ content: 'EXAMEN SOLICITADO', colSpan: 2 }]],
                     body: rows,
                     theme: 'grid',
                     margin: { left: 14, right: 14 },
-                    tableWidth: 182,
                     styles: {
-                        fontSize: 10, 
-                        cellPadding: 5,
+                        fontSize: 9.5,
+                        cellPadding: 4.5,
                         textColor: COLORS.TEXT_DARK,
                         valign: 'middle',
                         lineColor: COLORS.BORDER,
                         lineWidth: 0.1
                     },
-                    headStyles: { 
+                    columnStyles: {
+                        0: { cellWidth: 93.95 },
+                        1: { cellWidth: 93.95 }
+                    },
+                    headStyles: {
                         fillColor: COLORS.PRIMARY,
                         textColor: [255, 255, 255],
                         fontStyle: 'bold',
                         halign: 'left',
-                        cellPadding: 6
+                        cellPadding: 5
                     },
                     alternateRowStyles: {
                         fillColor: COLORS.BG_LIGHT
@@ -1024,13 +977,13 @@ export const generateExamsPDF = async (
             currentY = (doc.lastAutoTable?.finalY || currentY) + 25;
         } else {
              doc.setFontSize(11);
-             doc.setFont("helvetica", "italic");
+             doc.setFont(PDF_FONT, "italic");
              doc.setTextColor(COLORS.TEXT_GRAY[0], COLORS.TEXT_GRAY[1], COLORS.TEXT_GRAY[2]);
              doc.text("No se han solicitado exámenes específicos.", 105, currentY, { align: 'center' });
              currentY += 25;
         }
 
-        await drawSignature(doc, currentY, doctor, consultation);
+        await drawSignatureBlock(doc, doctor, consultation, currentY, template);
 
         return handlePdfOutput(doc, `Laboratorios_${patient.fullName.replace(/\s+/g, '_')}_${Date.now()}.pdf`, action);
 
@@ -1070,6 +1023,7 @@ export const generateResonanceOrdersPDF = async (
             doc.setFontSize(10);
             doc.setFont("helvetica", "normal");
             doc.text(dateLine, 196, 30, { align: 'right' });
+            doc.text(doc.splitTextToSize(order.examName || 'Resonancia Magnética', 105), 14, 32);
 
             let y = 36;
             doc.setFont("helvetica", "bold");
@@ -1206,6 +1160,8 @@ export const generateEegOrdersPDF = async (
             doc.setFontSize(12);
             doc.text("PROTOCOLO DE EPILEPSIA DE DIFICIL CONTROL", 105, 14, { align: 'center' });
             doc.text("NEUROFISIOLOGIA", 105, 20, { align: 'center' });
+            doc.setFontSize(9);
+            doc.text(doc.splitTextToSize(order.examName || 'EEG', 110), 14, 28);
 
             doc.setFont("helvetica", "normal");
             doc.setFontSize(9);
@@ -1289,12 +1245,17 @@ export const generateEegOrdersPDF = async (
             doc.text("Medicado(a) con", 14, y);
             doc.line(45, y + 1, 196, y + 1);
             doc.text(order.medicatedWith || "", 47, y);
-            y += 10;
+            y += 8;
 
-            const videoHours = order.videoMonitoringHours || order.duration || '';
+            // Duración del estudio (campo propio del formulario)
+            doc.text("Duración del estudio:", 14, y);
+            doc.line(52, y + 1, 120, y + 1);
+            doc.text(order.duration || "", 54, y);
+            y += 8;
+
             doc.text("Video Monitoreo", 14, y);
             doc.rect(48, y - 2, 14, 6);
-            doc.text(videoHours, 50, y + 2);
+            doc.text(order.videoMonitoringHours || '', 50, y + 2);
             doc.text("Horas", 66, y + 2);
             doc.text("Supresión de Sueño", 90, y + 2);
             doc.text("SI", 138, y + 2);

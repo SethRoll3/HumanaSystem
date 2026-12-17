@@ -207,7 +207,7 @@ export const DoctorScheduleAdmin: React.FC<DoctorScheduleAdminProps> = ({ curren
   });
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
 
-  const [bulkMode, setBulkMode] = useState<'week' | 'month'>('week');
+  const [bulkMode, setBulkMode] = useState<'week' | 'month' | 'permanent'>('week');
   const [bulkWeekdays, setBulkWeekdays] = useState<number[]>([1, 2, 3, 4, 5, 6]);
   const [bulkModeState, setBulkModeState] = useState<'available' | 'unavailable'>('available');
   const [bulkStartTime, setBulkStartTime] = useState('08:00');
@@ -236,13 +236,16 @@ export const DoctorScheduleAdmin: React.FC<DoctorScheduleAdminProps> = ({ curren
 
   const getScheduleForDate = (date: Date): DoctorDaySchedule | null => {
     const dateKey = toDateKey(date);
-    if (schedulesByDate[dateKey]) {
-      return schedulesByDate[dateKey];
-    }
+    const exception = schedulesByDate[dateKey];
     if (currentDoctor?.weeklySchedule) {
       const dayOfWeek = date.getDay();
       const rule = currentDoctor.weeklySchedule[dayOfWeek];
       if (rule) {
+        const ruleUpdatedAt = (rule.updatedAt as any)?.toMillis?.() ?? (rule.updatedAt ? new Date(rule.updatedAt as any).getTime() : 0);
+        const exceptionUpdatedAt = exception
+          ? ((exception.updatedAt as any)?.toMillis?.() ?? (exception.createdAt as any)?.toMillis?.() ?? new Date(exception.updatedAt || exception.createdAt || 0).getTime())
+          : 0;
+        if (exception && exceptionUpdatedAt > ruleUpdatedAt) return exception;
         return {
           id: `weekly-${dateKey}`,
           doctorId: selectedDoctorId,
@@ -251,12 +254,12 @@ export const DoctorScheduleAdmin: React.FC<DoctorScheduleAdminProps> = ({ curren
           mode: rule.mode,
           startTime: rule.startTime,
           endTime: rule.endTime,
-          createdAt: new Date(),
+          createdAt: rule.updatedAt || new Date(),
           createdBy: 'system'
         };
       }
     }
-    return null;
+    return exception || null;
   };
 
   const weekDays = useMemo(() => {
@@ -600,10 +603,32 @@ export const DoctorScheduleAdmin: React.FC<DoctorScheduleAdminProps> = ({ curren
       return;
     }
     const doctor = doctors.find(d => d.uid === selectedDoctorId);
-    const targetDates =
-      bulkMode === 'week'
-        ? getDatesForWeek(weekStart, bulkWeekdays)
-        : getDatesForMonth(bulkMonthDate, bulkWeekdays);
+    if (bulkMode === 'permanent') {
+      setIsApplyingBulk(true);
+      try {
+        const doctor = doctors.find(d => d.uid === selectedDoctorId);
+        if (!doctor) throw new Error('No se encontró el doctor seleccionado.');
+        const weeklySchedule = { ...(doctor.weeklySchedule || {}) };
+        bulkWeekdays.forEach(day => {
+          weeklySchedule[day] = bulkModeState === 'available'
+            ? { mode: 'available', startTime: bulkStartTime, endTime: bulkEndTime, updatedAt: new Date() }
+            : { mode: 'unavailable', updatedAt: new Date() };
+        });
+        await updateSystemUser(doctor.uid, { weeklySchedule }, currentUser.email);
+        const refreshedDoctors = fixedDoctorId ? [await userService.getDoctors().then(list => list.find(d => d.uid === fixedDoctorId) || doctor)] : await userService.getDoctors();
+        setDoctors(refreshedDoctors);
+        toast.success(`Horario permanente actualizado para ${bulkWeekdays.length} día(s) de ${doctor.name}. Los cambios aplican desde ahora.`);
+      } catch (e) {
+        console.error('Error actualizando patrón semanal permanente:', e);
+        toast.error('No se pudo guardar el horario permanente. Verifique la conexión e intente de nuevo.');
+      } finally {
+        setIsApplyingBulk(false);
+      }
+      return;
+    }
+    const targetDates = bulkMode === 'week'
+      ? getDatesForWeek(weekStart, bulkWeekdays)
+      : getDatesForMonth(bulkMonthDate, bulkWeekdays);
     if (targetDates.length === 0) {
       toast.error('No hay fechas válidas para aplicar');
       return;
@@ -1176,7 +1201,7 @@ export const DoctorScheduleAdmin: React.FC<DoctorScheduleAdminProps> = ({ curren
                       Horario masivo
                     </p>
                     <p className="text-xs font-semibold text-slate-700">
-                      Aplique una semana completa o un mes completo
+                      Aplique un horario a fechas específicas o establezca un patrón semanal permanente
                     </p>
                   </div>
                 </div>
@@ -1194,6 +1219,13 @@ export const DoctorScheduleAdmin: React.FC<DoctorScheduleAdminProps> = ({ curren
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${bulkMode === 'month' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'}`}
                   >
                     Mes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkMode('permanent')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${bulkMode === 'permanent' ? 'bg-emerald-700 text-white border-emerald-700' : 'bg-white text-slate-600 border-slate-200'}`}
+                  >
+                    Permanente
                   </button>
                 </div>
               </div>
@@ -1316,6 +1348,12 @@ export const DoctorScheduleAdmin: React.FC<DoctorScheduleAdminProps> = ({ curren
                   {isApplyingBulk ? 'Aplicando...' : 'Aplicar'}
                 </button>
               </div>
+
+              {bulkMode === 'permanent' && (
+                <p className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                  Se aplicará indefinidamente a los seis días seleccionados. Reemplaza horarios anteriores en esos días; los cambios por fecha que guardes después serán excepciones puntuales.
+                </p>
+              )}
 
               {bulkMode === 'month' && (
                 <div className="rounded-2xl border border-slate-200 bg-slate-50/60 p-3 space-y-3">

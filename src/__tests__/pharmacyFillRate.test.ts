@@ -206,6 +206,43 @@ describe('calculatePharmacyFillRate', () => {
     const r = calculatePharmacyFillRate(consultations, []);
     expect(r.buckets['0-24%']).toBe(1);
   });
+
+  it('counts every occurrence in missingMedicines timesPrescribed', () => {
+    const inventory = [med({ name: 'Paracetamol 500mg', stock: 5 })];
+    const consultations = [
+      { prescription: [item({ quantity: 10 })] }, // short
+      { prescription: [item({ quantity: 3 })] },  // enough
+    ];
+    const r = calculatePharmacyFillRate(consultations, inventory);
+    const missing = r.missingMedicines.find(m => m.name === 'Paracetamol 500mg');
+    expect(missing?.timesPrescribed).toBe(2);
+    expect(r.missingMedicines).toHaveLength(1);
+  });
+
+  it('does not list medicines with enough stock', () => {
+    const inventory = [med({ name: 'Paracetamol 500mg', stock: 10 })];
+    const consultations = [{ prescription: [item({ quantity: 5 })] }];
+    const r = calculatePharmacyFillRate(consultations, inventory);
+    expect(r.missingMedicines).toHaveLength(0);
+  });
+
+  it('counts a medicine once per recipe in topPrescribed', () => {
+    const consultations = [
+      { prescription: [item({ quantity: 1 }), item({ quantity: 1 })] },
+    ];
+    const r = calculatePharmacyFillRate(consultations, []);
+    expect(r.topPrescribed[0].count).toBe(1);
+  });
+
+  it('matches inventory by medId when the name differs', () => {
+    const inventory = [med({ id: 'med-42', name: 'Paracetamol 500mg', stock: 10 })];
+    const stockIndex = buildInventoryStockIndex(inventory);
+    const rate = calculateRecipeFillRate(
+      [item({ medId: 'med-42', name: 'Paracetamol genérico', quantity: 5 })],
+      stockIndex
+    );
+    expect(rate).toBe(1);
+  });
 });
 
 describe('calculateWeeklyFillRate', () => {
@@ -303,5 +340,17 @@ describe('calculateWeeklyFillRate', () => {
     expect(result).toHaveLength(1);
     expect(result[0].completeRate).toBe(0);
     expect(result[0].averageRate).toBe(0);
+  });
+
+  it('uses the Guatemala calendar for ISO week keys', () => {
+    // 2026-01-04 23:30 Guatemala = 2026-01-05 05:30 UTC (Monday UTC, Sunday GT)
+    const result = calculateWeeklyFillRate(
+      [{ date: Date.UTC(2026, 0, 5, 5, 30), prescription: [item({ quantity: 1 })] }],
+      [],
+      new Date(Date.UTC(2026, 0, 1, 12)),
+      new Date(Date.UTC(2026, 0, 31, 12))
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0].weekKey).toBe('2026-W01');
   });
 });

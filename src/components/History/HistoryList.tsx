@@ -31,7 +31,8 @@ export const HistoryList: React.FC<HistoryListProps> = ({ user, onSelectConsulta
     const isAdmin = user.role === 'admin';
     const isNurse = user.role === 'nurse';
     const isReceptionist = user.role === 'receptionist';
-    const hasAccess = isAdmin || isNurse || isDoctor || isReceptionist;
+    const isCashier = user.role === 'cashier';
+    const hasAccess = isAdmin || isNurse || isDoctor || isReceptionist || isCashier;
 
     useEffect(() => {
 
@@ -49,7 +50,7 @@ export const HistoryList: React.FC<HistoryListProps> = ({ user, onSelectConsulta
                 // Admin OR Nurse -> See ALL finished consultations.
                 // Doctor -> See ONLY their own finished consultations.
                 // Evitamos el 'in' de status en la query para no requerir índices compuestos complejos, filtramos en memoria
-                if (isAdmin || isNurse || isReceptionist) {
+                if (isAdmin || isNurse || isReceptionist || isCashier) {
                     q = query(
                         collection(db, 'consultations'), 
                         orderBy('date', 'desc'), 
@@ -80,7 +81,7 @@ export const HistoryList: React.FC<HistoryListProps> = ({ user, onSelectConsulta
         };
 
         fetchHistory();
-    }, [user.uid, isDoctor, isAdmin, isNurse, isReceptionist, hasAccess]);
+    }, [user.uid, isDoctor, isAdmin, isNurse, isReceptionist, isCashier, hasAccess]);
 
     // Debounced Firestore search by patientName when user types
     useEffect(() => {

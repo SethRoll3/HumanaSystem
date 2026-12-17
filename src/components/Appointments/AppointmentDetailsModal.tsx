@@ -12,7 +12,9 @@ import {
   Calendar, 
   Clock, 
   CheckCircle2, 
+  CheckCircle,
   AlertCircle,
+  AlertTriangle,
   FileText,
   Stethoscope,
   Video,
@@ -25,7 +27,9 @@ import { doc, updateDoc, Timestamp } from 'firebase/firestore';
 import { getPatientByDPI, patientService } from '../../services/patientService.ts';
 import { db } from '../../firebase/config.ts';
 import { PatientEditModal } from '../Patients/PatientEditModal';
+import { LabResultsManager } from '../Patients/LabResultsManager';
 import { toast } from 'sonner';
+import { ENABLE_NURSE_RESIDENT_FLOW, requiresNurseVitals } from '../../utils/nurseVitalsPolicy';
 
 interface AppointmentDetailsModalProps {
   isOpen: boolean;
@@ -39,10 +43,12 @@ interface AppointmentDetailsModalProps {
   onOpenResidentIntake?: () => void;
   users?: UserProfile[]; // Propiedad opcional para mapear nombres
   currentUser?: UserProfile;
+  /** Callback cuando se marca la transferencia inmediata (S1) */
+  onImmediateTransfer?: (appointment: Appointment) => void;
 }
 
 const paymentSchema = z.object({
-  receiptNumber: z.string().min(1, "El número de boleta es requerido"),
+  receiptNumber: z.string().optional().transform(value => value?.trim() ?? ''),
   amount: z.string().min(1, "El monto es requerido").transform((val) => Number(val))
 });
 
@@ -59,9 +65,11 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
   userRole,
   onOpenResidentIntake,
   users = [],
-  currentUser
+  currentUser,
+  onImmediateTransfer,
 }) => {
   const [showPaymentForm, setShowPaymentForm] = useState(false);
+  const [registeringFreeCheckIn, setRegisteringFreeCheckIn] = useState(false);
   const [showCancelForm, setShowCancelForm] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
   
@@ -116,6 +124,8 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
   const [showPatientEditModal, setShowPatientEditModal] = useState(false);
   const [patientForEdit, setPatientForEdit] = useState<Patient | null>(null);
   const [isLoadingPatientEdit, setIsLoadingPatientEdit] = useState(false);
+  const [patientForLabResults, setPatientForLabResults] = useState<Patient | null>(null);
+  const [isLoadingLabResults, setIsLoadingLabResults] = useState(false);
 
   const { register, handleSubmit, formState: { errors }, reset } = useForm({
     resolver: zodResolver(paymentSchema)
@@ -123,8 +133,10 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
 
   const isDoctor = userRole === 'doctor' || userRole === 'licenciado';
   const isAdmin = userRole === 'admin';
-  // Solo admins y recepcionistas pueden gestionar (confirmar, pagar, cancelar)
+  // Gestión de cita: confirmar, cancelar y editar datos.
   const canManage = userRole === 'admin' || userRole === 'receptionist';
+  // La cajera puede registrar el pago y editar el código de facturación.
+  const canManagePayment = canManage || userRole === 'cashier';
   const canEditConfirmationMethod = canManage;
   const canEditPaymentFields = canManage;
   const canEditConfirmedBy = isAdmin;
@@ -207,6 +219,7 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
     if (!isOpen) {
       setShowPatientEditModal(false);
       setPatientForEdit(null);
+      setPatientForLabResults(null);
       setIsLoadingPatientEdit(false);
     }
   }, [isOpen]);
@@ -265,8 +278,7 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
   };
   const isReceptionistUser = userRole === 'receptionist';
   const isAdminUser = userRole === 'admin';
-  const canConfigureNurseFlow = (isReceptionistUser || isAdminUser) && appointment.consultationType === 'Reconsulta';
-  const appointmentGoToNurse = appointment.goToNurse !== false;
+  const showNurseRoute = ENABLE_NURSE_RESIDENT_FLOW && (isReceptionistUser || isAdminUser);
 
   const handleOpenPatientEdit = async () => {
     if (!appointment.patientId) return;
@@ -283,6 +295,24 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
       toast.error('Error al cargar datos del paciente');
     } finally {
       setIsLoadingPatientEdit(false);
+    }
+  };
+
+  const handleOpenLabResults = async () => {
+    if (!appointment.patientId || isLoadingLabResults) return;
+    setIsLoadingLabResults(true);
+    try {
+      const patient = await getPatientByDPI(appointment.patientId);
+      if (!patient) {
+        toast.error('No se encontró el paciente de esta cita.');
+        return;
+      }
+      setPatientForLabResults(patient);
+    } catch (error) {
+      console.error('Error al cargar el paciente para subir resultados', error);
+      toast.error('No se pudieron cargar los resultados del paciente.');
+    } finally {
+      setIsLoadingLabResults(false);
     }
   };
 
@@ -384,14 +414,27 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
               <div>
                 <p className="text-lg font-bold text-slate-800">{displayPatientName}</p>
                 {canManage && (
-                  <button
-                    type="button"
-                    onClick={handleOpenPatientEdit}
-                    disabled={isLoadingPatientEdit}
-                    className="mt-2 inline-flex items-center gap-2 text-xs font-bold text-brand-700 hover:text-brand-800"
-                  >
-                    {isLoadingPatientEdit ? 'Cargando...' : 'Editar datos del paciente'}
-                  </button>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handleOpenPatientEdit}
+                      disabled={isLoadingPatientEdit}
+                      className="inline-flex items-center gap-2 text-xs font-bold text-brand-700 hover:text-brand-800"
+                    >
+                      {isLoadingPatientEdit ? 'Cargando...' : 'Editar datos del paciente'}
+                    </button>
+                    {currentUser && (
+                      <button
+                        type="button"
+                        onClick={handleOpenLabResults}
+                        disabled={isLoadingLabResults || !appointment.patientId}
+                        className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                      >
+                        <FileText className="h-4 w-4" />
+                        {isLoadingLabResults ? 'Cargando exámenes...' : 'Subir resultados de exámenes'}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -557,19 +600,26 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
                       </span>
                     </div>
                   )}
+                  {(appointment as any).outOfSchedule && (
+                    <div className="flex items-center gap-2 text-slate-600">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-[0.14em] border border-amber-200 bg-amber-100 text-amber-700">
+                        ⏰ Fuera de horario
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           </div>
 
-          {/* Razón de Consulta (Especialidad) */}
-          {appointment.reasonForConsultation && (
+          {/* Motivo de Consulta (texto del residente con prioridad) — solo primeras consultas */}
+          {appointment.consultationType !== 'Reconsulta' && (appointment.residentReasonForConsultation || appointment.reasonForConsultation) && (
             <div className="mb-6">
               <h3 className="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-2 flex items-center gap-2">
-                <Stethoscope className="w-4 h-4" /> Razón de Consulta
+                <Stethoscope className="w-4 h-4" /> Motivo de Consulta
               </h3>
-              <p className="text-slate-800 font-medium text-lg border-l-4 border-brand-500 pl-3">
-                {appointment.reasonForConsultation}
+              <p className="text-slate-800 font-medium text-lg border-l-4 border-brand-500 pl-3 whitespace-pre-line">
+                {appointment.residentReasonForConsultation || appointment.reasonForConsultation}
               </p>
             </div>
           )}
@@ -594,34 +644,18 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
             )}
           </div>
 
-          {canConfigureNurseFlow && (
+          {showNurseRoute && (
             <div className="mb-8 bg-slate-50 p-4 rounded-lg border border-slate-100 flex items-center justify-between">
               <div>
                 <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wide mb-1">
-                  Paso por enfermería (solo reconsulta)
+                  Signos vitales
                 </h3>
                 <p className="text-[11px] text-slate-600">
-                  {appointmentGoToNurse
-                    ? 'Después de pagar, el paciente irá con enfermería antes del doctor.'
-                    : 'Después de pagar, el paciente pasará directo con el doctor.'}
+                  {requiresNurseVitals(appointment.reasonForConsultation)
+                    ? 'Obligatorios: enfermería debe registrarlos antes de la consulta.'
+                    : 'Psicología y Nutrición: no se requieren signos vitales.'}
                 </p>
               </div>
-              {onUpdateAppointment && (appointment.status === 'scheduled' || appointment.status === 'confirmed_phone') && appointment.id && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const nextValue = !appointmentGoToNurse;
-                    await onUpdateAppointment(appointment.id!, { goToNurse: nextValue });
-                  }}
-                  className={`px-3 py-1.5 rounded-full text-xs font-bold border transition-colors ${
-                    appointmentGoToNurse
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-amber-50 text-amber-700 border-amber-200'
-                  }`}
-                >
-                  {appointmentGoToNurse ? 'Cambiar a directo a doctor' : 'Cambiar a con enfermería'}
-                </button>
-              )}
             </div>
           )}
 
@@ -692,14 +726,14 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
 
           {/* Payment Info if exists - MOSTRAR SIEMPRE QUE HAYA SIDO PAGADA */}
           {['paid_checked_in', 'resident_intake', 'in_progress', 'completed'].includes(appointment.status) && (
-             <div className="mb-8 bg-green-50 p-4 rounded-lg border border-green-100">
+             <div className={`mb-8 p-4 rounded-lg border ${appointment.transferFreeConsultation ? 'bg-emerald-50 border-emerald-200' : 'bg-green-50 border-green-100'}`}>
                <h3 className="text-sm font-bold text-green-800 mb-2 flex items-center gap-2">
-                 <CheckCircle2 className="w-4 h-4" /> Pago Registrado
+                 <CheckCircle2 className="w-4 h-4" /> {appointment.transferFreeConsultation ? 'Consulta gratis autorizada' : 'Pago Registrado'}
                </h3>
               {isEditing && canEditAppointment && canEditPaymentFields ? (
                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
                    <div className="space-y-1">
-                     <span className="text-green-700 font-medium block">No. Boleta:</span>
+                     <span className="text-green-700 font-medium block">No. Boleta (opcional):</span>
                      <input
                        value={editReceiptNumber}
                        onChange={(e) => setEditReceiptNumber(e.target.value)}
@@ -740,7 +774,7 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
                  <div className="grid grid-cols-2 gap-4 text-sm">
                    <div>
                      <span className="text-green-700 font-medium">No. Boleta:</span>
-                     <p className="text-green-900">{appointment.paymentReceipt}</p>
+                     <p className="text-green-900">{appointment.paymentReceipt || 'Sin boleta'}</p>
                    </div>
                    <div>
                      <span className="text-green-700 font-medium">Monto:</span>
@@ -824,18 +858,33 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
             )}
 
             {/* 2. Register Payment (Solo no-doctores) */}
-            {canManage && appointment.status === 'confirmed_phone' && !showPaymentForm && (
-              <div className="flex items-center justify-between bg-blue-50 p-4 rounded-lg border border-blue-100">
+            {canManagePayment && appointment.status === 'confirmed_phone' && !showPaymentForm && (
+              <div className={`flex items-center justify-between p-4 rounded-lg border ${appointment.transferFreeConsultation ? 'bg-emerald-50 border-emerald-200' : 'bg-blue-50 border-blue-100'}`}>
                  <div>
-                  <h4 className="font-bold text-blue-800">Pago en Caja</h4>
-                  <p className="text-xs text-blue-700">Registrar boleta para habilitar consulta</p>
+                  <h4 className={`font-bold ${appointment.transferFreeConsultation ? 'text-emerald-800' : 'text-blue-800'}`}>{appointment.transferFreeConsultation ? 'Consulta gratis autorizada' : 'Pago en Caja'}</h4>
+                  <p className={`text-xs ${appointment.transferFreeConsultation ? 'text-emerald-700' : 'text-blue-700'}`}>{appointment.transferFreeConsultation ? `Autorizó ${appointment.authorizedBy || 'un administrador'}; no cobrar.` : 'Registrar pago para habilitar consulta'}</p>
                 </div>
-                <button 
-                  onClick={() => setShowPaymentForm(true)}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium shadow-sm transition-colors flex items-center gap-2"
-                >
-                  <CreditCard className="w-4 h-4" /> Registrar Pago
-                </button>
+                {appointment.transferFreeConsultation ? (
+                  <button
+                    type="button"
+                    disabled={registeringFreeCheckIn}
+                    onClick={async () => {
+                      setRegisteringFreeCheckIn(true);
+                      try { await onRegisterPayment(appointment.id!, 'TRANSFERENCIA GRATIS', 0); }
+                      finally { setRegisteringFreeCheckIn(false); }
+                    }}
+                    className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg font-bold shadow-sm transition-colors disabled:opacity-60"
+                  >
+                    {registeringFreeCheckIn ? 'Registrando...' : 'Confirmar gratis y Check-in'}
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => setShowPaymentForm(true)}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium shadow-sm transition-colors flex items-center gap-2"
+                  >
+                    <CreditCard className="w-4 h-4" /> Registrar Pago
+                  </button>
+                )}
               </div>
             )}
 
@@ -872,7 +921,7 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
                  </div>
                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
                    <div>
-                     <label className="block text-sm font-medium text-slate-700 mb-1">No. Boleta</label>
+                     <label className="block text-sm font-medium text-slate-700 mb-1">No. Boleta (opcional)</label>
                      <input 
                        {...register('receiptNumber')}
                        className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-100 focus:border-blue-500"
@@ -928,6 +977,59 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
               >
                 <AlertCircle className="w-4 h-4" /> Marcar como no se presentó
               </button>
+            )}
+
+            {/* S1: Transferencia inmediata (devolver a recepción para reasignación urgente) */}
+            {isDoctor && ['in_progress', 'paid_checked_in', 'resident_intake'].includes(appointment.status) && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={() => onImmediateTransfer?.(appointment)}
+                  disabled={appointment.immediateTransfer}
+                  className={`w-full py-2 rounded-lg text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+                    appointment.immediateTransfer
+                      ? 'bg-emerald-50 text-emerald-700 border-2 border-emerald-200 cursor-not-allowed'
+                      : 'bg-red-600 text-white hover:bg-red-700 shadow-lg'
+                  }`}
+                >
+                  {appointment.immediateTransfer ? (
+                    <><CheckCircle className="w-4 h-4" /> Transferido a Recepción</>
+                  ) : (
+                    <><AlertTriangle className="w-4 h-4" /> Transferencia Inmediata</>
+                  )}
+                </button>
+                {appointment.immediateTransfer && (
+                  <p className="text-[10px] text-red-600 mt-1 text-center font-bold animate-pulse">
+                    ⏰ Asignar a {appointment.immediateTransferSpecialty || 'la especialidad solicitada'} antes del {appointment.immediateTransferDeadline ? new Date(appointment.immediateTransferDeadline).toLocaleString('es-GT', { timeZone: 'America/Guatemala' }) : '—'}. La consulta original permanece abierta.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {canManage && appointment.immediateTransfer && !appointment.transferFollowUpAppointmentId && (
+              <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                Recepción debe crear la nueva cita desde “Nueva Cita”. Al elegir al paciente, el sistema detectará esta transferencia y pedirá el código del administrador para autorizarla como gratis.
+              </div>
+            )}
+
+          {appointment.transferOriginAppointmentId && (
+            <div className="mb-5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
+              <p className="font-bold">Nueva cita de transferencia inmediata · consulta gratis autorizada</p>
+              <p className="mt-1">Especialidad: {appointment.immediateTransferSpecialty || appointment.reasonForConsultation} · Autorizó: {appointment.authorizedBy || 'Administrador'}.</p>
+            </div>
+          )}
+
+            {canManagePayment && appointment.transferFreeConsultation && (
+              <div className="mt-2 p-3 bg-emerald-50 border-2 border-emerald-200 rounded-lg">
+                <div className="flex items-center gap-2 text-emerald-700">
+                  <CheckCircle className="w-4 h-4" />
+                  <p className="text-xs font-bold">Consulta GRATIS autorizada</p>
+                </div>
+                <p className="text-[10px] text-emerald-600 mt-1">
+                  Autorizado por: <strong>{appointment.authorizedBy || '—'}</strong>
+                  {appointment.authorizationCodeUsed && <span> · Código: {appointment.authorizationCodeUsed}</span>}
+                </p>
+              </div>
             )}
 
             {showCancelForm && (
@@ -1092,6 +1194,22 @@ export const AppointmentDetailsModal: React.FC<AppointmentDetailsModalProps> = (
             }
           }}
         />
+      )}
+      {canManage && patientForLabResults && currentUser && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/70 p-4" role="dialog" aria-modal="true" aria-label="Subir resultados de exámenes">
+          <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div className="flex items-center justify-between gap-3 bg-slate-900 px-5 py-4 text-white">
+              <div>
+                <h3 className="text-lg font-bold">Subir resultados de exámenes</h3>
+                <p className="text-sm text-slate-200">{patientForLabResults.fullName}</p>
+              </div>
+              <button type="button" onClick={() => setPatientForLabResults(null)} aria-label="Cerrar carga de resultados" className="rounded-lg p-2 hover:bg-slate-700"><X className="h-5 w-5" /></button>
+            </div>
+            <div className="overflow-y-auto p-5">
+              <LabResultsManager patient={patientForLabResults} currentUser={currentUser} appointmentId={appointment.id} />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

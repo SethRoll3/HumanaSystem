@@ -14,6 +14,14 @@ function safeNormalize(value: string | undefined | null): string {
 
 export type FillBucket = '100%' | '75-99%' | '50-74%' | '25-49%' | '0-24%';
 
+export interface MissingMedicine {
+  name: string;
+  timesPrescribed: number;
+  currentStock: number;
+  reason: 'sin_stock' | 'stock_insuficiente' | 'externo';
+  isExternal: boolean;
+}
+
 export interface PharmacyFillRateResult {
   totalRecipes: number;
   buckets: Record<FillBucket, number>;
@@ -28,6 +36,7 @@ export interface PharmacyFillRateResult {
     isExternal: boolean;
     currentStock: number;
   }>;
+  missingMedicines: MissingMedicine[];
 }
 
 const EMPTY_BUCKETS: Record<FillBucket, number> = {
@@ -38,15 +47,33 @@ const EMPTY_BUCKETS: Record<FillBucket, number> = {
   '0-24%': 0,
 };
 
-/** Builds a name→Medicine index from non-external inventory. */
+/**
+ * Builds a medicine index from non-external inventory.
+ * Keys include the Firestore id (`id:<id>`) and the normalized name so the
+ * report can match a prescription by id first and by name as a fallback.
+ */
 export function buildInventoryStockIndex(inventory: Medicine[]): Map<string, Medicine> {
   const idx = new Map<string, Medicine>();
   for (const med of inventory) {
     if (med.isExternal) continue;
     const key = safeNormalize(med.name);
     if (key) idx.set(key, med);
+    if (med.id) idx.set(`id:${med.id}`, med);
   }
   return idx;
+}
+
+/** Resolves the inventory medicine for a prescription item, id first. */
+function findInventoryMedicine(
+  item: PrescriptionItem,
+  stockIndex: Map<string, Medicine>
+): Medicine | undefined {
+  if (item.medId) {
+    const byId = stockIndex.get(`id:${item.medId}`);
+    if (byId) return byId;
+  }
+  const key = safeNormalize(item.name);
+  return key ? stockIndex.get(key) : undefined;
 }
 
 /** Returns 0..1 ratio of fillability for one prescription, or null if empty. */
@@ -58,8 +85,7 @@ export function calculateRecipeFillRate(
   let totalRatio = 0;
   for (const item of prescription) {
     if (item.isExternal) continue;
-    const key = safeNormalize(item.name);
-    const inv = key ? stockIndex.get(key) : undefined;
+    const inv = findInventoryMedicine(item, stockIndex);
     if (!inv || (inv.stock || 0) <= 0) continue;
     const qty = item.quantity || 1;
     totalRatio += Math.min(1, (inv.stock || 0) / qty);
@@ -77,11 +103,27 @@ export function bucketize(rate: number): FillBucket {
   return '0-24%';
 }
 
+interface MedicineCounterEntry {
+  count: number;
+  isExternal: boolean;
+  originalName: string;
+  medId?: string;
+}
+
+interface MissingTrackerEntry {
+  timesPrescribed: number;
+  isExternal: boolean;
+  originalName: string;
+  medId?: string;
+  hasShortage: boolean;
+}
+
 /**
  * Aggregates fill rate across all consultations and returns the full result.
  * - `totalRecipes`: count of consultations with a prescription
  * - `uniqueMedicinesPrescribed`: distinct medicine names in the period (unique count)
- * - `topPrescribed`: top 10 medicines by prescription count, with current stock
+ * - `topPrescribed`: top 10 medicines by number of recipes, with current stock
+ * - `missingMedicines`: medicines that were short at least once in the period
  */
 export function calculatePharmacyFillRate(
   consultations: Array<{ prescription?: PrescriptionItem[] }>,
@@ -92,7 +134,8 @@ export function calculatePharmacyFillRate(
   const medicineNameSet = new Set<string>();
   const medicineNamesInternal = new Set<string>();
   const medicineNamesExternal = new Set<string>();
-  const medCounter = new Map<string, { count: number; isExternal: boolean; originalName: string }>();
+  const medCounter = new Map<string, MedicineCounterEntry>();
+  const missingTracker = new Map<string, MissingTrackerEntry>();
   let totalRecipes = 0;
   let totalItems = 0;
   let totalRate = 0;
@@ -107,6 +150,7 @@ export function calculatePharmacyFillRate(
       recipeCount++;
       buckets[bucketize(rate)]++;
     }
+    const seenInRecipe = new Set<string>();
     for (const item of c.prescription) {
       totalItems += item.quantity || 1;
       const originalName = (item.name || '').trim();
@@ -117,20 +161,57 @@ export function calculatePharmacyFillRate(
         if (item.isExternal) medicineNamesExternal.add(key);
         else medicineNamesInternal.add(key);
       }
-      const existing = medCounter.get(key) || { count: 0, isExternal: false, originalName };
-      existing.count += 1;
+
+      // Top 10: count the medicine once per recipe, even if it appears in
+      // more than one prescription group.
+      const existing = medCounter.get(key) || {
+        count: 0,
+        isExternal: false,
+        originalName,
+        medId: item.medId,
+      };
+      if (!seenInRecipe.has(key)) {
+        existing.count += 1;
+        seenInRecipe.add(key);
+      }
       existing.isExternal = existing.isExternal || !!item.isExternal;
+      if (!existing.medId && item.medId) existing.medId = item.medId;
       // Prefer the longest original name (more readable)
       if (originalName.length > existing.originalName.length) {
         existing.originalName = originalName;
       }
       medCounter.set(key, existing);
+
+      // Missing meds: count every occurrence, but only show medicines that
+      // were actually short at least once (or are external).
+      const qty = item.quantity || 1;
+      const miss = missingTracker.get(key) || {
+        timesPrescribed: 0,
+        isExternal: false,
+        originalName,
+        medId: item.medId,
+        hasShortage: false,
+      };
+      miss.timesPrescribed += 1;
+      if (!miss.medId && item.medId) miss.medId = item.medId;
+      if (originalName.length > miss.originalName.length) {
+        miss.originalName = originalName;
+      }
+      if (item.isExternal) {
+        miss.isExternal = true;
+        miss.hasShortage = true;
+      } else {
+        const inv = findInventoryMedicine(item, stockIndex);
+        const stock = inv ? (inv.stock || 0) : 0;
+        if (stock < qty) miss.hasShortage = true;
+      }
+      missingTracker.set(key, miss);
     }
   }
 
   const topPrescribed = Array.from(medCounter.entries())
     .map(([key, info]) => {
-      const inv = stockIndex.get(key);
+      const inv = (info.medId ? stockIndex.get(`id:${info.medId}`) : undefined) ?? stockIndex.get(key);
       return {
         name: info.originalName,
         count: info.count,
@@ -141,6 +222,29 @@ export function calculatePharmacyFillRate(
     .sort((a, b) => b.count - a.count)
     .slice(0, 10);
 
+  // Build missing medicines list
+  const missingMedicines: MissingMedicine[] = Array.from(missingTracker.entries())
+    .filter(([, info]) => info.hasShortage)
+    .map(([key, info]) => {
+      const inv = (info.medId ? stockIndex.get(`id:${info.medId}`) : undefined) ?? stockIndex.get(key);
+      const currentStock = inv ? (inv.stock || 0) : 0;
+      const reason: MissingMedicine['reason'] = info.isExternal
+        ? 'externo'
+        : currentStock <= 0 ? 'sin_stock' : 'stock_insuficiente';
+      return {
+        name: info.originalName,
+        timesPrescribed: info.timesPrescribed,
+        currentStock,
+        reason,
+        isExternal: info.isExternal,
+      };
+    })
+    .sort((a, b) => {
+      // External first, then most prescribed
+      if (a.isExternal !== b.isExternal) return a.isExternal ? -1 : 1;
+      return b.timesPrescribed - a.timesPrescribed || a.name.localeCompare(b.name, 'es');
+    });
+
   return {
     totalRecipes,
     buckets,
@@ -150,6 +254,7 @@ export function calculatePharmacyFillRate(
     uniqueMedicinesExternal: medicineNamesExternal.size,
     totalItemsPrescribed: totalItems,
     topPrescribed,
+    missingMedicines,
   };
 }
 
@@ -167,8 +272,10 @@ export interface WeeklyFillRate {
   totalItems: number;
 }
 
+/** ISO week key using Guatemala's calendar date (UTC-6, no DST). */
 function getIsoWeekKey(date: Date): string {
-  const temp = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const gt = new Date(date.getTime() - 6 * 60 * 60 * 1000);
+  const temp = new Date(Date.UTC(gt.getUTCFullYear(), gt.getUTCMonth(), gt.getUTCDate()));
   const dayNum = temp.getUTCDay() || 7;
   temp.setUTCDate(temp.getUTCDate() + 4 - dayNum);
   const yearStart = new Date(Date.UTC(temp.getUTCFullYear(), 0, 1));

@@ -25,11 +25,12 @@ export const MedicineNormalizationPage: React.FC<MedicineNormalizationPageProps>
     const [normalizationReviewed, setNormalizationReviewed] = useState(false);
     const [bitacora, setBitacora] = useState('');
     const [loading, setLoading] = useState(true);
-    const [dateRange, setDateRange] = useState<{ start: string; end: string }>({
-        start: startDate ? getGuatemalaDateStr(new Date(startDate)) : getGuatemalaDateStr(new Date()),
-        end: endDate ? getGuatemalaDateStr(new Date(endDate)) : getGuatemalaDateStr(new Date())
-    });
-    const [showDatePicker, setShowDatePicker] = useState(false);
+    // Rango fijo: desde el inicio de los tiempos hasta 2 días antes de hoy (el dato histórico es lo que importa)
+    const dateRange = useMemo(() => {
+        const end = new Date();
+        end.setDate(end.getDate() - 2);
+        return { start: '2000-01-01', end: getGuatemalaDateStr(end) };
+    }, []);
 
     const pendingClusters = useMemo(() =>
         duplicateClusters.filter(c =>
@@ -182,14 +183,6 @@ export const MedicineNormalizationPage: React.FC<MedicineNormalizationPageProps>
                 </div>
                 <div className="flex items-center gap-2">
                     <button
-                        onClick={() => setShowDatePicker(!showDatePicker)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
-                    >
-                        <Calendar className="w-4 h-4" />
-                        {dateRange.start} → {dateRange.end}
-                        {showDatePicker ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                    </button>
-                    <button
                         onClick={loadData}
                         disabled={loading}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold bg-slate-900 text-white hover:bg-slate-800 transition disabled:opacity-50"
@@ -200,38 +193,6 @@ export const MedicineNormalizationPage: React.FC<MedicineNormalizationPageProps>
                 </div>
             </div>
 
-            {showDatePicker && (
-                <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col md:flex-row gap-3">
-                    <div className="flex-1">
-                        <label className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-1 block">Fecha Inicio</label>
-                        <input
-                            type="date"
-                            value={dateRange.start}
-                            onChange={e => setDateRange(prev => ({ ...prev, start: e.target.value }))}
-                            className="w-full text-sm border border-slate-200 rounded-xl p-3 focus:ring-2 focus:ring-violet-200"
-                            max={dateRange.end}
-                        />
-                    </div>
-                    <div className="flex-1">
-                        <label className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-1 block">Fecha Fin</label>
-                        <input
-                            type="date"
-                            value={dateRange.end}
-                            onChange={e => setDateRange(prev => ({ ...prev, end: e.target.value }))}
-                            className="w-full text-sm border border-slate-200 rounded-xl p-3 focus:ring-2 focus:ring-violet-200"
-                            min={dateRange.start}
-                        />
-                    </div>
-                    <button
-                        onClick={loadData}
-                        disabled={loading}
-                        className="self-end px-4 py-2 text-sm font-bold rounded-xl bg-violet-600 text-white hover:bg-violet-700 transition disabled:opacity-50"
-                    >
-                        <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''} mr-1`} />
-                        Cargar
-                    </button>
-                </div>
-            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4">

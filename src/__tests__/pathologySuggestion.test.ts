@@ -1,4 +1,21 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+
+// Keep suggestion tests deterministic and independent from production Firebase/Gemini.
+vi.mock('firebase/firestore', () => ({
+    collection: vi.fn(),
+    doc: vi.fn(),
+    getDoc: vi.fn(() => Promise.resolve({ exists: () => false, data: () => null })),
+    getDocs: vi.fn(() => Promise.resolve({ docs: [] })),
+    increment: vi.fn(),
+    setDoc: vi.fn(() => Promise.resolve()),
+    serverTimestamp: vi.fn(() => 'SERVER_TIMESTAMP'),
+}));
+vi.mock('../firebase/config', () => ({ db: { _mock: true } }));
+vi.mock('../services/geminiService', () => ({
+    hasGeminiKey: vi.fn(() => false),
+    geminiClassifyDiagnosis: vi.fn(),
+}));
+
 import { suggestPathology } from '../services/pathologySuggestion';
 import { Pathology } from '../types';
 

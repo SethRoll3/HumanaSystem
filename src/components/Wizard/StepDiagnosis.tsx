@@ -2,48 +2,54 @@
 import * as React from 'react';
 import { useEffect, useState, useMemo } from 'react';
 import { useFormContext } from 'react-hook-form';
-import { collection, query, where, getDocs } from 'firebase/firestore';
-import { History, Activity, Calendar, FileText, Stethoscope, Lock, User, Eye, X, Pill, Thermometer, EyeOff, Paperclip, Image, File, FlaskConical, Download, ExternalLink, Share2, ShieldCheck, StickyNote, AlertTriangle, Scale, Wind, HeartPulse, Droplets } from 'lucide-react';
+import { arrayUnion, collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
+import { History, Activity, Calendar, FileText, Stethoscope, User, Eye, X, Pill, Thermometer, EyeOff, Paperclip, Image, File, FlaskConical, Download, ExternalLink, Share2, ShieldCheck, StickyNote, AlertTriangle, Scale, Wind, HeartPulse, Droplets, ClipboardList } from 'lucide-react';
 import { db } from '../../firebase/config.ts';
 import { Patient, UserProfile, Consultation } from '../../types.ts';
-import { motion } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import { ReferralNotesAlert } from './ReferralNotesAlert';
+import { createPortal } from 'react-dom';
+import { toast } from 'sonner';
+import { getPriorLabExamsWithResults, getUnreadPriorLabExams } from '../../utils/priorLabReview';
+import { getSpecialtyColor } from '../../utils/specialtyColors';
+import { StudyResultsList } from '../Patients/StudyResultsList';
 
 interface StepDiagnosisProps {
   patient: Patient;
   currentUser: UserProfile;
+  currentConsultationId?: string;
 }
 
-export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUser }) => {
+export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUser, currentConsultationId }) => {
   const { register, formState: { errors } } = useFormContext();
   const [history, setHistory] = useState<Consultation[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [expandedMedicalRecords, setExpandedMedicalRecords] = useState<Record<string, boolean>>({});
   const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [specialtyFilter, setSpecialtyFilter] = useState('');
+  const [reviewedLabExams, setReviewedLabExams] = useState<string[]>([]);
+  const [currentConsultationDate, setCurrentConsultationDate] = useState<number | undefined>();
+  const [reviewingLabExam, setReviewingLabExam] = useState<string | null>(null);
+  const [selectedHistoryDetail, setSelectedHistoryDetail] = useState<{ consultationId: string; section: 'labs' | 'prescription' | 'referrals' | 'nurse_notes' | 'studies' } | null>(null);
+  useEffect(() => {
+    if (!selectedHistoryDetail) return;
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setSelectedHistoryDetail(null); };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [selectedHistoryDetail]);
   const formatFileDate = (value: any) => {
     if (!value) return 'Sin fecha';
     const date = value?.toDate ? value.toDate() : new Date(value);
     return Number.isNaN(date.getTime()) ? 'Sin fecha' : date.toLocaleDateString('es-GT');
   };
-  const OMISSION_LABELS: Record<string, string> = {
-    diagnosis: 'Diagnóstico médico',
-    prescription: 'Receta / tratamiento',
-    exams: 'Laboratorios',
-    referrals: 'Referencias a especialistas',
-    nursing: 'Notas de enfermería',
-    signature: 'Firma del médico',
-  };
 
   useEffect(() => {
-    const fetchHistory = async () => {
       if (!patient?.id) return;
+      setHistory([]);
+      setSelectedHistoryDetail(null);
       setLoadingHistory(true);
-      try {
-        const q = query(
-          collection(db, 'consultations'),
-          where('patientId', '==', patient.id)
-        );
-        const snapshot = await getDocs(q);
+      const q = query(collection(db, 'consultations'), where('patientId', '==', patient.id));
+      return onSnapshot(q, snapshot => {
         const data = snapshot.docs
             .map(doc => ({ id: doc.id, ...(doc.data() as any) } as Consultation))
             // FIX: Include both FINISHED and DELIVERED status
@@ -51,15 +57,54 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
             .sort((a, b) => b.date - a.date);
             
         setHistory(data);
-
-      } catch (error) {
-        console.error("Error fetching patient history", error);
-      } finally {
         setLoadingHistory(false);
-      }
-    };
-    fetchHistory();
-  }, [patient]);
+      }, error => {
+        console.error("Error fetching patient history", error);
+        setLoadingHistory(false);
+      });
+  }, [patient?.id]);
+
+  useEffect(() => {
+    setReviewedLabExams([]);
+    setCurrentConsultationDate(undefined);
+    if (!currentConsultationId) return;
+    return onSnapshot(doc(db, 'consultations', currentConsultationId), snapshot => {
+      setReviewedLabExams((snapshot.data()?.reviewedLabExams as string[] | undefined) || []);
+      setCurrentConsultationDate(Number(snapshot.data()?.date) || undefined);
+    });
+  }, [currentConsultationId]);
+
+  const markLabExamReviewed = async (key: string) => {
+    if (!currentConsultationId || reviewedLabExams.includes(key)) return;
+    setReviewingLabExam(key);
+    try {
+      await updateDoc(doc(db, 'consultations', currentConsultationId), { reviewedLabExams: arrayUnion(key) });
+    } catch (error) {
+      console.error('Error al marcar examen revisado', error);
+      toast.error('No se pudo guardar la revisión del examen.');
+    } finally {
+      setReviewingLabExam(null);
+    }
+  };
+
+  const renderExam = (cons: Consultation, name: string) => {
+    const key = getPriorLabExamsWithResults([cons], currentConsultationDate).find(exam => exam.name === name.trim())?.key || `${cons.id}:${name.trim()}`;
+    const files = (cons.labResults || []).filter(result => result.examName?.trim() === name.trim());
+    const reviewed = reviewedLabExams.includes(key);
+    return (
+      <div key={key} className="rounded-lg border border-sky-200 bg-white p-3 space-y-1 min-w-0">
+        <p className="text-base md:text-lg font-semibold text-slate-800">{name}</p>
+        {files.length > 0 ? files.map((file, index) => (
+          <a key={`${file.url}-${index}`} href={file.url} target="_blank" rel="noopener noreferrer" className="block text-base text-brand-700 underline break-all">Ver resultado: {file.name}</a>
+        )) : <p className="text-sm text-slate-500">Resultado pendiente de cargar</p>}
+        {files.length > 0 && currentConsultationId && (
+          <button type="button" onClick={() => markLabExamReviewed(key)} disabled={reviewed || reviewingLabExam === key} className="text-base font-bold text-sky-800 disabled:opacity-70">
+            {reviewed ? '✓ Revisado' : '□ Marcar como revisado'}
+          </button>
+        )}
+      </div>
+    );
+  };
 
   const parseVitals = (vitalsLine: string) => {
     const result: Record<string, string> = {};
@@ -122,7 +167,22 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
     });
   }, [patient?.medical_history]);
 
-  const filteredHistory = history;
+  const filteredHistory = useMemo(() => {
+    if (!specialtyFilter) return history;
+    return history.filter(c => (c as any).doctorSpecialty === specialtyFilter);
+  }, [history, specialtyFilter]);
+
+  const availableSpecialties = useMemo(() => {
+    const set = new Set<string>();
+    history.forEach(c => {
+      const spec = (c as any).doctorSpecialty;
+      if (spec) set.add(spec);
+    });
+    return Array.from(set).sort();
+  }, [history]);
+
+  const unreadLabExams = useMemo(() => getUnreadPriorLabExams(history, reviewedLabExams, currentConsultationDate), [history, reviewedLabExams, currentConsultationDate]);
+  const selectedDetailConsultation = history.find(consultation => consultation.id === selectedHistoryDetail?.consultationId);
 
   const getOptionalExams = (c: Consultation) => {
       const allExams = c.exams || [];
@@ -135,10 +195,10 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
     <motion.div 
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
-      className="space-y-8"
+      className="space-y-4"
     >
-      <div className="flex items-center justify-between border-b pb-4 mb-6">
-        <h3 className="text-xl font-bold text-slate-800">Evaluación Clínica</h3>
+      <div className="flex items-center justify-between border-b pb-3 mb-4">
+        <h3 className="text-xl font-bold text-slate-800">Expediente Clínico</h3>
         <span className="text-sm font-medium text-brand-600 bg-brand-50 px-3 py-1 rounded-full">Paso 1 de 4</span>
       </div>
 
@@ -146,6 +206,12 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
         patientId={patient.id}
         doctorSpecialties={currentUser.specialties || (currentUser.specialty ? [currentUser.specialty] : [])}
       />
+      {unreadLabExams.length > 0 && (
+        <div role="status" className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-amber-900 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm font-semibold"><AlertTriangle className="inline h-4 w-4 mr-1" /> Hay {unreadLabExams.length} examen{unreadLabExams.length === 1 ? '' : 'es'} anterior{unreadLabExams.length === 1 ? '' : 'es'} con resultado sin marcar como revisado{unreadLabExams.length === 1 ? '' : 's'}.</p>
+          <button type="button" onClick={() => setSelectedHistoryDetail({ consultationId: unreadLabExams[0].consultationId, section: 'labs' })} className="rounded-lg bg-amber-700 px-3 py-2 text-sm font-bold text-white hover:bg-amber-800">Ver laboratorios</button>
+        </div>
+      )}
       
       {/* --- SECCIÓN A: HISTORIAL (TOP) --- */}
       <div className="space-y-6">
@@ -154,12 +220,27 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
              initial={{ y: -10, opacity: 0 }}
              animate={{ y: 0, opacity: 1 }}
              transition={{ delay: 0.1 }}
-             className="bg-slate-50 border border-slate-200 rounded-2xl p-6 shadow-sm flex flex-col gap-4"
+             className="bg-slate-50 border border-slate-200 rounded-2xl p-3 shadow-sm flex flex-col gap-3"
           >
              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
                  <h4 className="font-bold text-slate-800 flex items-center gap-2 text-base">
-                    <Activity className="w-5 h-5 text-brand-600"/> Consultas Previas ({filteredHistory.length})
+                     <Activity className="w-5 h-5 text-brand-600"/> Consultas Previas ({filteredHistory.length})
                  </h4>
+                 {availableSpecialties.length > 0 && (
+                     <div className="flex items-center gap-2">
+                         <label className="text-xs font-bold text-slate-500 uppercase">Especialidad:</label>
+                         <select
+                             value={specialtyFilter}
+                             onChange={(e) => setSpecialtyFilter(e.target.value)}
+                             className="px-3 py-1.5 rounded-xl text-sm font-bold border border-slate-200 bg-white text-slate-700 hover:border-brand-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-200 outline-none transition-all cursor-pointer"
+                         >
+                             <option value="">Todas</option>
+                             {availableSpecialties.map(spec => (
+                                 <option key={spec} value={spec}>{spec}</option>
+                             ))}
+                         </select>
+                     </div>
+                 )}
              </div>
              
              {loadingHistory ? (
@@ -179,248 +260,132 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
                      const hasLabsSection =
                        (cons.referralGroups && cons.referralGroups.length > 0) ||
                        (cons.exams && cons.exams.length > 0) ||
-                       !!cons.referralNote;
+                       !!cons.referralNote || !!cons.labResults?.length;
                      const hasSpecialtyRefs = !!(cons.specialtyReferrals && cons.specialtyReferrals.length > 0);
+                     const hasStudySection = (cons.resonanceOrders?.length || 0) + (cons.eegOrders?.length || 0) + (cons.studyResults?.length || 0) > 0;
                      const hasNurseNotes = !!cons.followUpText;
-                     const hasVitals = !!cons.vitals;
-                     const hasMentalObservation = !!cons.mentalHealthObservation;
-                     const omissionEntries = Object.entries(cons.omittedFields || {}).filter(
-                       ([, value]) => !!value
-                     );
-                     const hasOmissions = omissionEntries.length > 0;
+                      const hasVitals = !!cons.vitals;
+                      const hasMentalObservation = !!cons.mentalHealthObservation;
+                      const specialtyTokens = getSpecialtyColor(cons.reasonForConsultation || (cons as any).doctorSpecialty || cons.reason);
 
-                     return (
-                      <div
-                        key={consKey}
-                        className="bg-slate-100 border border-slate-200 rounded-2xl p-4 md:p-5 space-y-4 shadow-sm"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div className="flex items-center gap-3">
-                            <div className="bg-white text-brand-600 p-2 rounded-xl border border-slate-200">
-                              <Calendar className="w-4 h-4" />
-                            </div>
-                            <div>
-                              <p className="text-sm font-bold text-slate-800">
-                                {consDate.toLocaleDateString()}
-                                <span className="ml-2 text-[11px] text-slate-500">
-                                  {consDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                                </span>
-                              </p>
-                              <p className="text-xs text-slate-500">
-                                Dr. {cons.doctorName?.replace('Dr. ', '') || 'Sin nombre'}
-                                {(cons as any).doctorSpecialty && (
-                                  <span className="ml-1 text-[10px] text-slate-400">
-                                    · {(cons as any).doctorSpecialty}
-                                  </span>
-                                )}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2 text-[10px]">
-                            <span className="px-2 py-1 rounded-full bg-slate-800 text-white uppercase tracking-wide">
-                              {cons.status === 'finished'
-                                ? 'Finalizada'
-                                : cons.status === 'delivered'
-                                ? 'Entregada'
-                                : cons.status}
-                            </span>
-                            {cons.followUpRequired && (
-                              <span className="px-2 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-1">
-                                <Lock className="w-3 h-3" /> Seguimiento
-                              </span>
-                            )}
-                          </div>
-                        </div>
+                      return (
+                       <div
+                         key={consKey}
+                         className={`relative overflow-hidden rounded-2xl border p-4 md:p-5 space-y-4 shadow-sm ${specialtyTokens.bg} ${specialtyTokens.border}`}
+                       >
+                         <span className={`absolute left-0 top-4 bottom-4 w-1 rounded-r-full ${specialtyTokens.accent}`} aria-hidden="true" />
+                         <div className="flex flex-wrap items-center gap-3 pl-2">
+                           <div className={`p-2 rounded-xl border ${specialtyTokens.chipBg} ${specialtyTokens.chipText} ${specialtyTokens.chipBorder}`}>
+                             <Calendar className="w-4 h-4" />
+                           </div>
+                           <span className="text-sm font-extrabold text-slate-900">
+                             {consDate.toLocaleDateString('es-GT', { timeZone: 'America/Guatemala', dateStyle: 'medium' })}
+                             <span className="text-[11px] text-slate-500 font-normal ml-1">
+                               {consDate.toLocaleTimeString('es-GT', { timeZone: 'America/Guatemala', hour: '2-digit', minute: '2-digit' })}
+                             </span>
+                           </span>
+                           <span className="text-xs font-bold text-slate-700">
+                             Dr. {cons.doctorName?.replace('Dr. ', '') || 'Sin nombre'}
+                           </span>
+                           {(cons as any).doctorSpecialty && (
+                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/70 text-slate-600 border border-slate-200 uppercase tracking-wide">
+                               {(cons as any).doctorSpecialty}
+                             </span>
+                           )}
+                           {cons.consultationType !== 'Reconsulta' && (cons.residentReasonForConsultation || cons.reasonForConsultation || cons.reason) && (
+                             <span className={`px-2.5 py-1 rounded-full text-xs font-bold border ${specialtyTokens.chipBg} ${specialtyTokens.chipText} ${specialtyTokens.chipBorder}`}>
+                               <span className="uppercase tracking-wide">Motivo de consulta:</span>{' '}
+                               {cons.residentReasonForConsultation || cons.reasonForConsultation || cons.reason}
+                             </span>
+                           )}
+                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                          <div>
-                            <div className="flex items-center gap-2 mb-2">
-                              <div className="bg-slate-800 text-white p-1.5 rounded-lg">
-                                <Stethoscope className="w-3 h-3" />
+                          {hasVitals && cons.vitals && (
+                            <div className="md:col-span-2">
+                              <div className="flex items-center gap-2 mb-2">
+                                <div className="bg-amber-100 text-amber-700 p-1.5 rounded-lg border border-amber-200">
+                                  <Thermometer className="w-3 h-3" />
+                                </div>
+                                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">Signos Vitales</p>
                               </div>
-                              <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">Diagnóstico</p>
+                              <div className="p-3 bg-white border border-slate-200 rounded-xl flex flex-wrap gap-x-6 gap-y-1 text-xs md:text-sm text-slate-700">
+                                <span><strong className="font-semibold">Temperatura:</strong> {cons.vitals.temp} °C</span>
+                                <span><strong className="font-semibold">Peso:</strong> {cons.vitals.weight} Lbs.</span>
+                                <span><strong className="font-semibold">Presión arterial:</strong> {cons.vitals.pressure}</span>
+                              </div>
                             </div>
-                            <div className="bg-white p-3 rounded-xl border border-slate-200 text-slate-700 text-xs md:text-sm leading-relaxed">
-                              {cons.diagnosis || 'Sin diagnóstico registrado.'}
+                          )}
+                          <div className="md:col-span-2 space-y-5">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-2">
+                                <div className="bg-slate-800 text-white p-2 rounded-lg">
+                                  <Stethoscope className="w-4 h-4" />
+                                </div>
+                                <p className="text-sm md:text-base font-bold text-slate-700 uppercase tracking-wide">Datos subjetivos y objetivos</p>
+                                {!cons.clinicalSummary && (
+                                  <span className="text-xs text-slate-400 italic font-normal normal-case tracking-normal">Sin registro.</span>
+                                )}
+                              </div>
+                              {cons.clinicalSummary && (
+                                <div className="bg-white p-4 md:p-5 rounded-xl border border-slate-200 text-slate-800 text-xl md:text-2xl leading-relaxed whitespace-pre-line break-words">
+                                  {cons.clinicalSummary}
+                                </div>
+                              )}
+                            </div>
+                            <div>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-2">
+                                <div className="bg-slate-800 text-white p-2 rounded-lg">
+                                  <FileText className="w-4 h-4" />
+                                </div>
+                                <p className="text-sm md:text-base font-bold text-slate-700 uppercase tracking-wide">Diagnóstico</p>
+                                {!cons.diagnosis && (
+                                  <span className="text-xs text-slate-400 italic font-normal normal-case tracking-normal">Sin registro.</span>
+                                )}
+                              </div>
+                              {cons.diagnosis && (
+                                <div className="bg-white p-4 md:p-5 rounded-xl border border-slate-200 text-slate-800 text-xl md:text-2xl leading-relaxed whitespace-pre-line break-words">
+                                  {cons.diagnosis}
+                                </div>
+                              )}
+                            </div>
+                            <div>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-2">
+                                <div className="bg-slate-800 text-white p-2 rounded-lg">
+                                  <ClipboardList className="w-4 h-4" />
+                                </div>
+                                <p className="text-sm md:text-base font-bold text-slate-700 uppercase tracking-wide">Plan de estudio y tratamiento</p>
+                                {!cons.studyAndTreatmentPlan && (
+                                  <span className="text-xs text-slate-400 italic font-normal normal-case tracking-normal">Sin registro.</span>
+                                )}
+                              </div>
+                              {cons.studyAndTreatmentPlan && (
+                                <div className="bg-white p-4 md:p-5 rounded-xl border border-slate-200 text-slate-800 text-xl md:text-2xl leading-relaxed whitespace-pre-line break-words">
+                                  {cons.studyAndTreatmentPlan}
+                                </div>
+                              )}
                             </div>
                           </div>
 
-                          <div className="bg-emerald-50 border-2 border-emerald-300 ring-2 ring-emerald-200 rounded-2xl p-4 shadow-md">
-                            <div className="flex items-center gap-2 mb-2">
-                              <div className="bg-emerald-600 text-white p-1.5 rounded-lg shadow-sm">
-                                <Pill className="w-3 h-3" />
-                              </div>
-                              <p className="text-xs font-bold text-emerald-800 uppercase tracking-wide">Receta médica</p>
-                            </div>
-                            {hasPrescription ? (
-                              <div className="space-y-2">
-                                {cons.prescription && cons.prescription.length > 0 && (
-                                  <div className="border border-emerald-200 rounded-xl overflow-hidden overflow-x-auto bg-white">
-                                    <table className="w-full text-xs md:text-sm text-left min-w-[380px]">
-                                      <thead className="bg-emerald-100 text-emerald-700 font-semibold border-b border-emerald-200">
-                                        <tr>
-                                          <th className="px-3 py-2 md:px-4">Medicamento</th>
-                                          <th className="px-3 py-2 md:px-4">Cant</th>
-                                          <th className="px-3 py-2 md:px-4">Ind</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody className="divide-y divide-emerald-50">
-                                        {cons.prescription.map((item, idx) => (
-                                          <tr key={idx} className="bg-white">
-                                            <td className="px-3 py-2 md:px-4 font-medium text-slate-800">{item.name}</td>
-                                            <td className="px-3 py-2 md:px-4 text-slate-600">{item.quantity}</td>
-                                            <td className="px-3 py-2 md:px-4 text-slate-500 italic">{item.dosage}</td>
-                                          </tr>
-                                        ))}
-                                      </tbody>
-                                    </table>
-                                  </div>
-                                )}
-                                {cons.prescriptionNotes && (
-                                  <div className="bg-yellow-50 border border-yellow-100 p-3 rounded-xl">
-                                    <p className="text-[10px] font-bold text-yellow-700 uppercase mb-1 flex items-center gap-1">
-                                      <StickyNote className="w-3 h-3" /> Notas / Cuidados
-                                    </p>
-                                    <p className="text-xs text-yellow-900">{cons.prescriptionNotes}</p>
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              <p className="text-[11px] text-emerald-600 italic">Sin receta registrada.</p>
-                            )}
+                          <div className="md:col-span-2 flex flex-wrap gap-2">
+                            <button type="button" disabled={!hasPrescription} onClick={() => setSelectedHistoryDetail({ consultationId: consKey, section: 'prescription' })} className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 text-sm font-bold text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50 flex items-center gap-2"><Pill className="h-4 w-4" /> Ver receta</button>
+                            <button type="button" disabled={!hasLabsSection} onClick={() => setSelectedHistoryDetail({ consultationId: consKey, section: 'labs' })} className="rounded-xl border border-sky-300 bg-sky-50 px-4 py-2 text-sm font-bold text-sky-800 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50 flex items-center gap-2"><FlaskConical className="h-4 w-4" /> Ver laboratorios {unreadLabExams.some(exam => exam.consultationId === consKey) && <span className="rounded-full bg-amber-600 px-2 py-0.5 text-xs text-white">Pendiente</span>}</button>
+                            <button type="button" disabled={!hasStudySection} onClick={() => setSelectedHistoryDetail({ consultationId: consKey, section: 'studies' })} className="rounded-xl border border-violet-300 bg-violet-50 px-4 py-2 text-sm font-bold text-violet-800 hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-50 flex items-center gap-2"><Stethoscope className="h-4 w-4" /> Ver estudios</button>
+                            <button type="button" disabled={!hasSpecialtyRefs} onClick={() => setSelectedHistoryDetail({ consultationId: consKey, section: 'referrals' })} className="rounded-xl border border-pink-300 bg-pink-50 px-4 py-2 text-sm font-bold text-pink-800 hover:bg-pink-100 disabled:cursor-not-allowed disabled:opacity-50 flex items-center gap-2"><Share2 className="h-4 w-4" /> Ver referencias</button>
+                            <button type="button" disabled={!hasNurseNotes} onClick={() => setSelectedHistoryDetail({ consultationId: consKey, section: 'nurse_notes' })} className="rounded-xl border border-violet-300 bg-violet-50 px-4 py-2 text-sm font-bold text-violet-800 hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-50 flex items-center gap-2"><ShieldCheck className="h-4 w-4" /> Ver notas de enfermería</button>
                           </div>
-
-                          {hasLabsSection && (
-                            <div className="md:col-span-2">
-                              <div className="flex items-center gap-2 mb-2">
-                                <div className="bg-sky-50 text-sky-700 p-1.5 rounded-lg border border-sky-100">
-                                  <FlaskConical className="w-3 h-3" />
-                                </div>
-                                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">
-                                  Laboratorios y Diagnósticos Genéricos
-                                </p>
-                              </div>
-                              <div className="space-y-3">
-                                {cons.referralNote && (
-                                  <div className="bg-blue-50 border border-blue-100 p-3 rounded-lg text-xs text-blue-800">
-                                    <span className="font-semibold">Nota general: </span>
-                                    {cons.referralNote}
-                                  </div>
-                                )}
-                                {cons.referralGroups?.map((group, idx) => (
-                                  <div
-                                    key={group.id || idx}
-                                    className="p-3 rounded-lg border bg-brand-50/20 border-brand-100"
-                                  >
-                                    <div className="flex justify-between items-start mb-2">
-                                      <span className="text-sm font-bold text-brand-800">{group.pathology}</span>
-                                    </div>
-                                    {group.note && (
-                                      <p className="text-xs text-slate-500 italic mb-2 bg-white p-2 rounded border border-slate-100">
-                                        {group.note}
-                                      </p>
-                                    )}
-                                    <div className="flex flex-wrap gap-1">
-                                      {group.exams.map((e) => (
-                                        <span
-                                          key={e}
-                                          className="px-2 py-0.5 bg-white text-slate-600 rounded text-[10px] border shadow-sm"
-                                        >
-                                          {e}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  </div>
-                                ))}
-                                {(() => {
-                                  const optionals = getOptionalExams(cons);
-                                  if (optionals.length > 0) {
-                                    return (
-                                      <div className="p-3 rounded-lg border bg-slate-50 border-slate-200">
-                                        <span className="text-xs font-bold text-slate-500 block mb-2 uppercase">
-                                          Otros exámenes / Laboratorios
-                                        </span>
-                                        <div className="flex flex-wrap gap-1">
-                                          {optionals.map((e) => (
-                                            <span
-                                              key={e}
-                                              className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] border border-slate-200 font-medium"
-                                            >
-                                              {e}
-                                            </span>
-                                          ))}
-                                        </div>
-                                      </div>
-                                    );
-                                  }
-                                  return null;
-                                })()}
-                              </div>
-                            </div>
-                          )}
-
-                          {hasSpecialtyRefs && (
-                            <div className="md:col-span-2">
-                              <div className="flex items-center gap-2 mb-2">
-                                <div className="bg-pink-50 text-pink-700 p-1.5 rounded-lg border border-pink-100">
-                                  <Share2 className="w-3 h-3" />
-                                </div>
-                                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">
-                                  Referencia a especialistas
-                                </p>
-                              </div>
-                              <div className="space-y-2">
-                                {cons.specialtyReferrals?.map((ref) => (
-                                  <div
-                                    key={ref.id}
-                                    className="flex items-start gap-2.5 p-3 bg-pink-50 border-l-4 border-pink-500 rounded-r-lg"
-                                  >
-                                    <Stethoscope className="w-4 h-4 text-pink-600 flex-shrink-0 mt-0.5" />
-                                    <div className="flex-1 min-w-0">
-                                      <span className="font-bold text-pink-800 text-sm block">{ref.specialty}</span>
-                                      {ref.note && <p className="mt-1 text-xs text-pink-900 italic">{ref.note}</p>}
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          {hasNurseNotes && (
-                            <div className="md:col-span-2">
-                              <div className="flex items-center gap-2 mb-2">
-                                <div className="bg-slate-800 text-white p-1.5 rounded-lg">
-                                  <ShieldCheck className="w-3 h-3" />
-                                </div>
-                                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">
-                                  Notas de enfermería
-                                </p>
-                              </div>
-                              <div className="p-3 bg-white border border-slate-200 rounded-xl text-xs md:text-sm text-slate-600 italic leading-relaxed">
-                                {cons.followUpText}
-                              </div>
-                            </div>
-                          )}
-
-                          {(hasVitals || hasMentalObservation) && (
+                          {hasMentalObservation && (
                             <div className="md:col-span-2">
                               <div className="flex items-center gap-2 mb-2">
                                 <div className="bg-slate-100 text-slate-700 p-1.5 rounded-lg border border-slate-200">
                                   <Thermometer className="w-3 h-3" />
                                 </div>
                                 <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">
-                                  Resumen clínico
+                                  Observaciones
                                 </p>
                               </div>
                               <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-2 text-xs md:text-sm text-slate-700">
-                                {hasVitals && cons.vitals && (
-                                  <div>
-                                    <p className="font-semibold mb-1">Signos vitales</p>
-                                    <p>Temperatura: {cons.vitals.temp} °C</p>
-                                    <p>Peso: {cons.vitals.weight} Lbs.</p>
-                                    <p>Presión arterial: {cons.vitals.pressure}</p>
-                                  </div>
-                                )}
+
                                 {hasMentalObservation && cons.mentalHealthObservation && (
                                   <div>
                                     <p className="font-semibold mb-1">Observación de salud mental</p>
@@ -431,54 +396,6 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
                             </div>
                           )}
 
-                          {cons.importantNotices && (
-                            <div className="md:col-span-2">
-                              <div className="flex items-center gap-2 mb-2">
-                                <div className="bg-red-50 text-red-600 p-1.5 rounded-lg border border-red-100">
-                                  <AlertTriangle className="w-3 h-3" />
-                                </div>
-                                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">
-                                  Avisos importantes
-                                </p>
-                              </div>
-                              <div className="p-3 bg-red-50/60 border border-red-100 rounded-xl text-xs md:text-sm text-red-900 leading-relaxed">
-                                {cons.importantNotices}
-                              </div>
-                            </div>
-                          )}
-
-                          {hasOmissions && (
-                            <div className="md:col-span-2">
-                              <div className="flex items-center gap-2 mb-2">
-                                <div className="bg-slate-900 text-white p-1.5 rounded-lg">
-                                  <FileText className="w-3 h-3" />
-                                </div>
-                                <p className="text-xs font-bold text-slate-700 uppercase tracking-wide">
-                                  Omisiones en esta consulta
-                                </p>
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                {omissionEntries.map(([key, value]) => {
-                                  const v = value as boolean | string;
-                                  const label = OMISSION_LABELS[key] || key;
-                                  const isEdited = v === 'edited';
-                                  return (
-                                    <span
-                                      key={key}
-                                      className={`px-2 py-1 rounded-full text-[10px] font-bold uppercase border ${
-                                        isEdited
-                                          ? 'bg-amber-50 border-amber-200 text-amber-700'
-                                          : 'bg-red-50 border-red-200 text-red-700'
-                                      }`}
-                                    >
-                                      {label}
-                                      {isEdited ? ' (editado)' : ' omitido'}
-                                    </span>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          )}
                         </div>
                       </div>
                      );
@@ -492,71 +409,12 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
              initial={{ y: 10, opacity: 0 }}
              animate={{ y: 0, opacity: 1 }}
              transition={{ delay: 0.15 }}
-             className="bg-amber-50/60 border border-amber-200 rounded-2xl p-6 shadow-sm flex flex-col justify-between"
+             className="bg-amber-50/60 border border-amber-200 rounded-2xl p-3 shadow-sm flex flex-col justify-between"
           >
              <div>
                 <h4 className="font-bold text-amber-800 flex items-center gap-2 mb-2 text-base">
-                    <History className="w-5 h-5"/> Signos Vitales
+                    <Paperclip className="w-5 h-5"/> Archivos pre-humanaClinic
                 </h4>
-                {medicalHistoryEntries.length === 0 ? (
-                    <p className="text-sm text-slate-600 mb-4">
-                        Sin registro detallado.
-                    </p>
-                ) : (
-                    <div className="space-y-4 mb-4">
-                        {medicalHistoryEntries.map((entry, entryIdx) => (
-                            <div
-                                key={entry.id}
-                                className="bg-white border border-amber-200 rounded-2xl shadow-sm overflow-hidden"
-                            >
-                                {/* Header: Enfermera y fecha */}
-                                {entry.headerLine && (
-                                    <div className="bg-brand-900 px-4 py-2.5 flex items-center justify-between">
-                                        <div className="flex items-center gap-2">
-                                            <User className="w-3.5 h-3.5 text-brand-200" />
-                                            <span className="text-xs font-bold text-white">{entry.nurseName || 'Enfermería'}</span>
-                                        </div>
-                                        <span className="text-[10px] text-brand-200 font-medium">{entry.nurseDate}</span>
-                                    </div>
-                                )}
-                                <div className="p-4 space-y-3">
-                                    {/* Vitals grid con íconos */}
-                                    {Object.keys(entry.parsedVitals).length > 0 && (
-                                        <div className="grid grid-cols-3 md:grid-cols-6 gap-2">
-                                            {vitalsConfig.map(vc => {
-                                                const val = entry.parsedVitals[vc.key];
-                                                if (!val) return null;
-                                                const Icon = vc.icon;
-                                                return (
-                                                    <div key={vc.key} className={`${vc.bg} rounded-xl p-2 flex flex-col items-center gap-1 border border-slate-100`}>
-                                                        <Icon className={`w-3.5 h-3.5 ${vc.color}`} />
-                                                        <span className="text-[9px] font-bold text-slate-400 uppercase">{vc.label}</span>
-                                                        <span className="text-xs font-bold text-slate-800">{val} {vc.unit}</span>
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-                                    {/* Observaciones */}
-                                    {entry.obsLine && (
-                                        <div className="bg-amber-50 border border-amber-100 rounded-xl px-3 py-2">
-                                            <p className="text-[10px] font-bold text-amber-700 uppercase mb-0.5">Observaciones</p>
-                                            <p className="text-xs text-amber-900 leading-relaxed">{entry.obsLine.replace(/^observaciones:\s*/i, '')}</p>
-                                        </div>
-                                    )}
-                                    {/* Otras líneas */}
-                                    {entry.otherLines.length > 0 && (
-                                        <p className="text-xs text-slate-600 leading-relaxed">{entry.otherLines.join(' · ')}</p>
-                                    )}
-                                    {/* Fallback si no hay nada estructurado */}
-                                    {!entry.headerLine && !entry.vitalsLine && !entry.obsLine && entry.otherLines.length === 0 && entry.raw && (
-                                        <p className="text-xs text-slate-600">{entry.raw}</p>
-                                    )}
-                                </div>
-                            </div>
-                        ))}
-                    </div>
-                )}
                 {patient.historyFiles && patient.historyFiles.length > 0 && (
                     <div className="mb-4">
                         <div className="flex flex-wrap gap-2 mb-2">
@@ -612,25 +470,62 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
           </motion.div>
       </div>
 
-      <hr className="border-slate-200" />
+      {/* --- PRIMER CUADRO: DATOS SUBJETIVOS Y OBJETIVOS + DIAGNÓSTICO (donde escribe el médico) --- */}
+      <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.1 }}
+        className="w-full bg-white rounded-2xl border-2 border-brand-300 shadow-md p-5 md:p-7">
+        <div className="flex items-center gap-3 mb-5">
+          <div className="bg-brand-600 text-white p-2.5 rounded-xl">
+            <Stethoscope className="w-6 h-6"/>
+          </div>
+          <h4 className="text-xl font-bold text-slate-800">Datos subjetivos y objetivos</h4>
+        </div>
 
-      {/* --- SECCIÓN B: RESUMEN DE CONSULTA --- */}
-      <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.3 }}>
-          <h4 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
-            <div className="bg-slate-800 text-white p-1.5 rounded-lg">
-                <Stethoscope className="w-4 h-4"/>
-            </div>
-            Resumen de consulta
-          </h4>
-          
-          <textarea 
-            rows={8}
-            {...register('diagnosis', { required: "El diagnóstico es obligatorio" })}
-            className={`w-full bg-white border border-slate-300 text-slate-900 text-sm rounded-xl focus:ring-2 focus:ring-brand-500 focus:border-brand-500 block p-4 placeholder-slate-400 shadow-sm transition-all resize-none ${errors.diagnosis ? 'border-red-500' : ''}`}
-            placeholder="Escriba aquí el cuadro clínico detallado, síntomas observados y conclusiones médicas..."
-          />
-          {errors.diagnosis && <span className="text-red-500 text-xs font-semibold mt-2 ml-1 block">{errors.diagnosis.message as string}</span>}
+        <div className="space-y-5">
+          <div>
+            <label className="text-base font-bold text-slate-600 uppercase tracking-wide mb-2 block">
+              Datos subjetivos y objetivos
+            </label>
+            <textarea
+              id="field-clinicalSummary"
+              rows={14}
+              {...register('clinicalSummary', { required: "Los datos subjetivos y objetivos son obligatorios" })}
+              className={`w-full bg-white border-2 rounded-xl text-lg md:text-xl leading-relaxed text-slate-900 focus:ring-2 focus:ring-brand-500 block p-5 placeholder-slate-400 shadow-sm transition-all resize-y min-h-[340px] ${errors.clinicalSummary ? 'border-red-400' : 'border-brand-300'}`}
+              placeholder="Escriba aquí los datos subjetivos y objetivos: cuadro clínico detallado, síntomas observados y hallazgos..."
+            />
+            {errors.clinicalSummary && <span className="text-red-500 text-sm font-semibold mt-1 block">{errors.clinicalSummary.message as string}</span>}
+          </div>
+
+          <div className="border-t border-slate-200 pt-5">
+            <label className="text-base font-bold text-slate-600 uppercase tracking-wide mb-2 block">
+              Diagnóstico
+            </label>
+            <textarea
+              id="field-diagnosis"
+              rows={8}
+              {...register('diagnosis', { required: "El diagnóstico es obligatorio" })}
+              className={`w-full bg-white border-2 rounded-xl text-lg md:text-xl leading-relaxed text-slate-900 focus:ring-2 focus:ring-brand-500 block p-5 placeholder-slate-400 shadow-sm transition-all resize-y min-h-[200px] ${errors.diagnosis ? 'border-red-400' : 'border-brand-300'}`}
+              placeholder="Escriba el diagnóstico principal de la consulta..."
+            />
+            {errors.diagnosis && <span className="text-red-500 text-sm font-semibold mt-1 block">{errors.diagnosis.message as string}</span>}
+          </div>
+
+          <div className="border-t border-slate-200 pt-5">
+            <label className="text-base font-bold text-slate-600 uppercase tracking-wide mb-2 block">
+              Plan de estudio y tratamiento
+            </label>
+            <textarea
+              id="field-studyAndTreatmentPlan"
+              rows={8}
+              {...register('studyAndTreatmentPlan', { required: "El plan de estudio y tratamiento es obligatorio" })}
+              className={`w-full bg-white border-2 rounded-xl text-lg md:text-xl leading-relaxed text-slate-900 focus:ring-2 focus:ring-brand-500 block p-5 placeholder-slate-400 shadow-sm transition-all resize-y min-h-[200px] ${errors.studyAndTreatmentPlan ? 'border-red-400' : 'border-brand-300'}`}
+              placeholder="Escriba el plan de estudio y tratamiento indicado al paciente..."
+            />
+            {errors.studyAndTreatmentPlan && <span className="text-red-500 text-sm font-semibold mt-1 block">{errors.studyAndTreatmentPlan.message as string}</span>}
+          </div>
+        </div>
       </motion.div>
+
+      <hr className="border-slate-200" />
 
       {/* --- MODAL 1: ANTECEDENTES Y ARCHIVOS --- */}
       {showHistoryModal && (
@@ -735,7 +630,48 @@ export const StepDiagnosis: React.FC<StepDiagnosisProps> = ({ patient, currentUs
           </div>
       )}
 
-      {/* --- MODAL 2: DETALLE CONSULTA PASADA (FULL) --- */}
+      {selectedHistoryDetail && selectedDetailConsultation && createPortal(
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/60 p-4" onClick={() => setSelectedHistoryDetail(null)}>
+          <div role="dialog" aria-modal="true" aria-label={`Detalle de ${selectedHistoryDetail.section === 'labs' ? 'laboratorios' : selectedHistoryDetail.section === 'prescription' ? 'receta' : selectedHistoryDetail.section === 'nurse_notes' ? 'notas de enfermería' : selectedHistoryDetail.section === 'studies' ? 'estudios' : 'referencias'} anteriores`} className="w-full max-w-3xl max-h-[85vh] overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl" onClick={event => event.stopPropagation()}>
+            <div className="mb-4 flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-2xl font-bold text-slate-900">{selectedHistoryDetail.section === 'labs' ? 'Laboratorios y exámenes' : selectedHistoryDetail.section === 'prescription' ? 'Receta médica' : selectedHistoryDetail.section === 'nurse_notes' ? 'Notas de enfermería' : selectedHistoryDetail.section === 'studies' ? 'Estudios de resonancia y EEG' : 'Referencias a especialistas'}</h3>
+                <p className="text-sm text-slate-500">Consulta del {new Date(selectedDetailConsultation.date).toLocaleDateString('es-GT', { timeZone: 'America/Guatemala' })} · {selectedDetailConsultation.doctorName || 'Médico sin nombre'}</p>
+              </div>
+              <button type="button" aria-label="Cerrar detalle" onClick={() => setSelectedHistoryDetail(null)} className="rounded-lg p-2 text-slate-600 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+            </div>
+            {selectedHistoryDetail.section === 'prescription' && <div className="space-y-3">
+              {!!selectedDetailConsultation.prescription?.length && <div className="overflow-x-auto rounded-xl border border-emerald-200"><table className="w-full min-w-[420px] text-left text-base md:text-lg"><thead className="bg-emerald-50"><tr><th className="p-3">Medicamento</th><th className="p-3">Cantidad</th><th className="p-3">Indicación</th></tr></thead><tbody>{selectedDetailConsultation.prescription.map((item, index) => <tr key={`${item.medId}-${index}`} className="border-t border-slate-100"><td className="p-3 font-semibold">{item.name}</td><td className="p-3">{item.quantity}</td><td className="p-3">{item.dosage}</td></tr>)}</tbody></table></div>}
+              {selectedDetailConsultation.prescriptionNotes && <div className="rounded-xl bg-amber-50 p-3 text-base md:text-lg text-amber-900"><strong>Notas / cuidados:</strong> {selectedDetailConsultation.prescriptionNotes}</div>}
+            </div>}
+            {selectedHistoryDetail.section === 'labs' && <div className="space-y-4">
+              {selectedDetailConsultation.referralNote && <p className="rounded-xl bg-sky-50 p-3 text-base md:text-lg text-sky-900"><strong>Nota del laboratorio:</strong> {selectedDetailConsultation.referralNote}</p>}
+              {selectedDetailConsultation.referralGroups?.map((group, index) => <div key={group.id || index} className="rounded-xl border border-sky-200 p-3"><h4 className="mb-2 font-bold text-lg text-sky-900">{group.pathology}</h4>{group.note && <p className="mb-2 text-base text-slate-600">{group.note}</p>}<div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{group.exams.map(name => renderExam(selectedDetailConsultation, name))}</div></div>)}
+              {(() => {
+                const otherNames = [...new Set([...getOptionalExams(selectedDetailConsultation), ...(selectedDetailConsultation.labResults || []).map(result => result.examName)])].filter(Boolean);
+                const groupedNames = new Set((selectedDetailConsultation.referralGroups || []).flatMap(group => group.exams));
+                const extras = otherNames.filter(name => !groupedNames.has(name));
+                return extras.length > 0 && <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{extras.map(name => renderExam(selectedDetailConsultation, name))}</div>;
+              })()}
+            </div>}
+            {selectedHistoryDetail.section === 'referrals' && <div className="space-y-2">{selectedDetailConsultation.specialtyReferrals?.map(referral => <div key={referral.id} className="rounded-xl border border-pink-200 bg-pink-50 p-3"><p className="font-bold text-lg text-pink-900">{referral.specialty}</p>{referral.note && <p className="mt-1 text-base md:text-lg text-pink-900">{referral.note}</p>}</div>)}</div>}
+            {selectedHistoryDetail.section === 'studies' && (
+              <StudyResultsList consultations={[selectedDetailConsultation]} />
+            )}
+            {selectedHistoryDetail.section === 'nurse_notes' && (
+              <div className="rounded-xl border border-violet-200 bg-violet-50 p-4 md:p-5">
+                <div className="mb-2 flex items-center gap-2">
+                  <ShieldCheck className="h-5 w-5 text-violet-700" />
+                  <p className="font-bold text-violet-900">Notas de enfermería</p>
+                </div>
+                <p className="whitespace-pre-line text-lg md:text-xl leading-relaxed text-slate-800">
+                  {selectedDetailConsultation.followUpText || 'Sin registro.'}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>, document.body
+      )}
     </motion.div>
   );
 };

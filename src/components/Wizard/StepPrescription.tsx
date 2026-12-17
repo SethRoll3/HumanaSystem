@@ -1,24 +1,70 @@
 import * as React from 'react';
 import { useState, useEffect, useRef } from 'react';
 import { useFormContext, useFieldArray } from 'react-hook-form';
-import { Search, Plus, Trash2, Pill, ExternalLink, StickyNote, Filter, FileText, AlertTriangle, Microscope, Sparkles, Eye, Lock, Copy } from 'lucide-react';
+import { Search, Plus, Trash2, Pill, ExternalLink, StickyNote, Filter, FileText, AlertTriangle, Microscope, Sparkles, Eye, Lock, Copy, X, History, Loader2, CheckCircle2 } from 'lucide-react';
 import { getAllMedicines, saveExternalMedicine, getPathologies } from '../../services/inventoryService.ts';
-import { parsePrescriptionWithAI, analyzeExternalMedicine, analyzeFollowUpIntent } from '../../services/geminiService.ts';
+import { parsePrescriptionWithAI, analyzeExternalMedicine, analyzeFollowUpIntent, geminiClassifyDiagnosis } from '../../services/geminiService.ts';
 import { normalizeText } from '../../services/pharmacySalesService.ts';
 import { suggestPathology } from '../../services/pathologySuggestion.ts';
 import { suggestProfileForPathology } from '../../data/diagnosticProfiles.ts';
-import { Medicine, UserProfile, Pathology, PrescriptionGroup } from '../../types.ts';
+import { Medicine, UserProfile, Pathology, PrescriptionGroup, PrescriptionItem, Patient, Consultation } from '../../types.ts';
+import { collection, doc, getDoc, getDocs, onSnapshot, query, where } from 'firebase/firestore';
+import { db } from '../../firebase/config.ts';
+import { findLatestPriorPrescription } from '../../utils/prescriptionTreatment.ts';
+import { getCurrentReportedMedications } from '../../utils/reportedMedications.ts';
 import { logAuditAction } from '../../services/auditService.ts';
+import { PrescriptionPreviewModal } from './PrescriptionPreviewModal.tsx';
+import { buildPrescriptionPreviewData } from '../../utils/prescriptionPreview.ts';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'framer-motion';
 
 interface StepPrescriptionProps {
     currentUser: UserProfile;
+    patientId?: string;
+    currentConsultationId?: string;
+    referenceDate?: number;
+    compact?: boolean;
+    consultationType?: 'Nueva' | 'Reconsulta';
 }
 
 const COMMON_MOLECULES = ['Paracetamol', 'Ibuprofeno', 'Acetaminofen', 'Aspirina', 'Diclofenaco', 'Omeprazol'];
 type SearchMode = 'all' | 'molecule';
 type MatchType = 'molecule' | 'name' | 'brand';
+
+// --- CLASIFICACIÓN DE EPILEPSIA (se activa cuando el diagnóstico médico es epilepsia) ---
+const EPILEPSY_TYPES = [
+  'Epilepsia focal',
+  'Epilepsia generalizada',
+  'Epilepsia combinada generalizada y focal',
+  'Epilepsia de tipo desconocido',
+];
+
+const EPILEPSY_ETIOLOGIES = [
+  'Estructural',
+  'Genética',
+  'Infecciosa',
+  'Metabólica',
+  'Inmunológica',
+  'Desconocida',
+];
+
+const NOT_ASSIGNABLE = 'No asignable';
+
+const EPILEPSY_CRISIS_TYPES = [
+  'Focal con conciencia preservada',
+  'Focal con conciencia alterada',
+  'Focal a bilateral tónico-clónica',
+  'Crisis de ausencia',
+  'Crisis generalizada tónico-clónica',
+  'Mioclónicas',
+  'Tónicas',
+  'Atónicas',
+  'Clónicas',
+  'Mioclónico-atónicas',
+  'Espasmos epilépticos',
+  'Mioclonías negativas',
+  'Crisis desconocidas',
+];
 
 export function getMatchType(med: Medicine, term: string): MatchType | null {
     if (!term.trim()) return null;
@@ -51,8 +97,8 @@ export function highlightMatch(text: string, term: string): React.ReactNode {
     return (<>{before}<mark className="bg-yellow-200 text-slate-900 px-0.5 rounded font-bold">{matched}</mark>{after}</>);
 }
 
-export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser }) => {
-    const { register, control, setValue, watch, setFocus, formState: { errors } } = useFormContext();
+export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser, patientId, currentConsultationId, referenceDate, consultationType }) => {
+    const { register, control, setValue, watch, setFocus, getValues, formState: { errors } } = useFormContext();
     const { fields: groupFields, append: appendGroup, remove: removeGroup } = useFieldArray({
         control,
         name: "prescriptionGroups"
@@ -73,11 +119,43 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
     const [followUpTouched, setFollowUpTouched] = useState(false);
     const [pathologies, setPathologies] = useState<Pathology[]>([]);
     const [suggestedPathology, setSuggestedPathology] = useState<Pathology | null>(null);
+    const [showEpilepsyModal, setShowEpilepsyModal] = useState(false);
+    const [epilepsyType, setEpilepsyType] = useState('');
+    const [epilepsyEtiologies, setEpilepsyEtiologies] = useState<string[]>([]);
+    const [epilepsyCrisisTypes, setEpilepsyCrisisTypes] = useState<string[]>([]);
+    const [epilepsyDetected, setEpilepsyDetected] = useState(false);
+    const [previousPrescription, setPreviousPrescription] = useState<{ consultationId: string; date: number; items: PrescriptionItem[] } | null>(null);
+    const [loadingPreviousPrescription, setLoadingPreviousPrescription] = useState(false);
+    const [reportedPatient, setReportedPatient] = useState<Patient | null>(null);
+    const [previewOpen, setPreviewOpen] = useState(false);
+    const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+    const [previewLoading, setPreviewLoading] = useState(false);
+    const [previewError, setPreviewError] = useState<string | null>(null);
+    const previewUrlRef = useRef<string | null>(null);
+    const previewRequestRef = useRef(0);
+    // Tratamiento anterior: controlar que solo se puede presionar una vez por medicamento
+    const [keptTreatmentKeys, setKeptTreatmentKeys] = useState<Set<string>>(new Set());
+    // Ref para hacer scroll a los medicamentos al aplicar tratamiento anterior
+    const prescriptionGroupsRef = useRef<HTMLDivElement>(null);
+    const [reportedMedicationsError, setReportedMedicationsError] = useState(false);
+    const currentReportedMedications = reportedPatient ? getCurrentReportedMedications(reportedPatient) : [];
     const followUpRequestText = watch('followUpRequestText');
     const followUpEstimatedDate = watch('followUpEstimatedDate');
     const followUpDays = watch('followUpDays');
     const diagnosis = watch('diagnosis');
     const noPrescriptionReasonText = watch('noPrescriptionReasonText');
+
+    useEffect(() => {
+        setReportedPatient(null);
+        setReportedMedicationsError(false);
+        if (!patientId) return;
+        return onSnapshot(doc(db, 'patients', patientId), snapshot => {
+            setReportedPatient(snapshot.exists() ? { id: snapshot.id, ...(snapshot.data() as Omit<Patient, 'id'>) } : null);
+        }, error => {
+            console.error('No se pudieron cargar medicamentos referidos', error);
+            setReportedMedicationsError(true);
+        });
+    }, [patientId]);
 
     useEffect(() => {
         const load = async () => {
@@ -90,6 +168,58 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
         };
         load();
     }, []);
+
+    useEffect(() => {
+        let cancelled = false;
+        const loadPreviousPrescription = async () => {
+            if (!patientId) {
+                setPreviousPrescription(null);
+                return;
+            }
+            setLoadingPreviousPrescription(true);
+            try {
+                const snapshot = await getDocs(query(
+                    collection(db, 'consultations'),
+                    where('patientId', '==', patientId)
+                ));
+                const source = findLatestPriorPrescription(
+                    snapshot.docs.map(item => ({ id: item.id, ...(item.data() as any) })),
+                    currentConsultationId,
+                    referenceDate,
+                );
+                if (!cancelled) {
+                    setPreviousPrescription(source);
+                }
+            } catch (error) {
+                console.error('Error loading latest prescribed treatment:', error);
+                if (!cancelled) setPreviousPrescription(null);
+            } finally {
+                if (!cancelled) setLoadingPreviousPrescription(false);
+            }
+        };
+        void loadPreviousPrescription();
+        return () => { cancelled = true; };
+    }, [patientId, currentConsultationId, referenceDate]);
+
+    // Detectar epilepsia en el DIAGNÓSTICO MÉDICO (no en el resumen de consulta)
+    useEffect(() => {
+        if (!diagnosis || !diagnosis.trim() || epilepsyDetected) return;
+        const lower = diagnosis.toLowerCase();
+        if (lower.includes('epilepsia') || lower.includes('epileps') || lower.includes('convuls')) {
+            setEpilepsyDetected(true);
+            setShowEpilepsyModal(true);
+            return;
+        }
+        const detect = async () => {
+            const result = await geminiClassifyDiagnosis(diagnosis);
+            if (result?.categoria === 'Epilepsia') {
+                setEpilepsyDetected(true);
+                setShowEpilepsyModal(true);
+            }
+        };
+        const timer = setTimeout(detect, 800);
+        return () => clearTimeout(timer);
+    }, [diagnosis, epilepsyDetected]);
 
     useEffect(() => {
         if (!diagnosis || !diagnosis.trim() || pathologies.length === 0) {
@@ -222,6 +352,54 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
         setShowDropdown(false);
     };
 
+    const keepPreviousTreatment = (previousItem: PrescriptionItem) => {
+        const itemKey = previousItem.medId || normalizeText(previousItem.name);
+        // Solo se puede presionar una vez por medicamento
+        if (keptTreatmentKeys.has(itemKey)) return;
+
+        const currentGroups = (watch('prescriptionGroups') || []) as PrescriptionGroup[];
+        if (currentGroups.length === 0) {
+            toast.error('Agregue una receta antes de mantener el tratamiento.');
+            return;
+        }
+        const normalizedName = normalizeText(previousItem.name);
+        let foundGroup = -1;
+        let foundItem = -1;
+        currentGroups.forEach((group, groupIndex) => {
+            const itemIndex = (group.items || []).findIndex(item =>
+                (previousItem.medId && item.medId === previousItem.medId) || normalizeText(item.name) === normalizedName
+            );
+            if (itemIndex >= 0 && foundItem < 0) {
+                foundGroup = groupIndex;
+                foundItem = itemIndex;
+            }
+        });
+        const previousDosage = previousItem.dosage || '';
+        const markedItem: PrescriptionItem = {
+            ...previousItem,
+            quantity: previousItem.quantity || 1,
+            duration_days: previousItem.duration_days || '',
+            dosage: previousDosage,
+            treatmentDecision: 'maintained',
+            previousDosage,
+            previousPrescriptionDate: previousPrescription?.date,
+        };
+        if (foundGroup >= 0 && foundItem >= 0) {
+            setValue(`prescriptionGroups.${foundGroup}.items.${foundItem}`, markedItem, { shouldDirty: true });
+        } else {
+            const targetGroup = Math.min(activeGroupIndex, currentGroups.length - 1);
+            setValue(`prescriptionGroups.${targetGroup}.items`, [...(currentGroups[targetGroup].items || []), markedItem], { shouldDirty: true });
+        }
+
+        // Marcar como usado y hacer scroll a los medicamentos
+        setKeptTreatmentKeys(prev => new Set(prev).add(itemKey));
+        setTimeout(() => {
+            prescriptionGroupsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 100);
+
+        toast.success(`${previousItem.name}: se mantendrá la dosis de la última receta.`);
+    };
+
     const addManualExternal = async () => {
         if (!searchTerm) return;
         const medName = searchTerm;
@@ -278,6 +456,80 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
         });
     };
 
+    useEffect(() => () => {
+        if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+    }, []);
+
+    const closePrescriptionPreview = () => {
+        previewRequestRef.current += 1;
+        setPreviewOpen(false);
+        setPreviewLoading(false);
+        setPreviewError(null);
+        if (previewUrlRef.current) {
+            URL.revokeObjectURL(previewUrlRef.current);
+            previewUrlRef.current = null;
+        }
+        setPreviewUrl(null);
+    };
+
+    const openPrescriptionPreview = async () => {
+        if (!reportedPatient) return;
+        const requestId = ++previewRequestRef.current;
+        setPreviewOpen(true);
+        setPreviewLoading(true);
+        setPreviewError(null);
+        if (previewUrlRef.current) {
+            URL.revokeObjectURL(previewUrlRef.current);
+            previewUrlRef.current = null;
+        }
+        setPreviewUrl(null);
+
+        try {
+            let savedConsultation: Partial<Consultation> | null = null;
+            if (currentConsultationId) {
+                const snapshot = await getDoc(doc(db, 'consultations', currentConsultationId));
+                if (snapshot.exists()) {
+                    savedConsultation = snapshot.data() as Partial<Consultation>;
+                }
+            }
+            if (requestId !== previewRequestRef.current) return;
+
+            const values = getValues();
+            const { consultation, doctor } = buildPrescriptionPreviewData({
+                formValues: {
+                    prescriptionGroups: (values.prescriptionGroups || []) as PrescriptionGroup[],
+                    prescriptionNotes: values.prescriptionNotes,
+                    followUpDays: values.followUpDays,
+                    followUpEstimatedDate: values.followUpEstimatedDate,
+                    followUpRequired: values.followUpRequired,
+                    signature: values.signature,
+                },
+                savedConsultation,
+                patient: reportedPatient,
+                doctor: currentUser,
+                currentConsultationId,
+                referenceDate,
+                consultationType,
+            });
+
+            const { generatePrescriptionPDF } = await import('../../services/pdfService');
+            const url = await generatePrescriptionPDF(consultation, reportedPatient, doctor, 'blob');
+            if (requestId !== previewRequestRef.current) {
+                if (url) URL.revokeObjectURL(url);
+                return;
+            }
+            if (!url) throw new Error('No se pudo generar el PDF de la receta.');
+            previewUrlRef.current = url;
+            setPreviewUrl(url);
+        } catch (error) {
+            if (requestId !== previewRequestRef.current) return;
+            console.error('Error generando la vista previa de la receta', error);
+            setPreviewError('No se pudo generar la vista previa. Verifica tu conexión e inténtalo de nuevo.');
+        } finally {
+            if (requestId === previewRequestRef.current) setPreviewLoading(false);
+        }
+    };
+
     const handleFollowUpBlur = async (value: string) => {
         const trimmed = value.trim();
         if (!trimmed) {
@@ -301,6 +553,7 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
     const allGroupsEmpty = (watch('prescriptionGroups') || []).every((g: PrescriptionGroup) => !g.items || g.items.length === 0);
 
     return (
+        <>
         <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.4 }} className="space-y-8 pb-10">
             {/* COLOR CODE HEADER */}
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-wrap items-center gap-4">
@@ -315,45 +568,139 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
                 </div>
             </div>
 
-            {/* 1. DIAGNÓSTICO MÉDICO */}
-            <div className="space-y-4 bg-slate-50 border border-slate-200 rounded-2xl p-5 shadow-sm">
-                <h4 className="text-lg font-bold text-slate-800 flex items-center gap-2">
-                    <div className="bg-slate-900 text-white p-1.5 rounded-lg"><FileText className="w-4 h-4" /></div>
-                    <span className="bg-white text-slate-800 px-2 py-0.5 rounded-lg border border-slate-200">1. Diagnóstico Médico</span>
-                </h4>
-                <div>
-                    <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-2 block">Resumen de diagnóstico (Obligatorio)</label>
-                    <textarea id="diagnosis-input" rows={3} {...register('diagnosis', { required: true })}
-                        placeholder="Escriba el diagnóstico principal de la consulta..."
-                        className={`w-full text-sm bg-white border rounded-xl p-4 focus:ring-2 focus:border-transparent placeholder:text-slate-400 text-slate-900 shadow-sm resize-none ${errors.diagnosis ? 'border-red-300 focus:ring-red-200' : 'border-slate-300 focus:ring-emerald-500'}`} />
-                    {errors.diagnosis && <p className="text-[10px] text-red-500 mt-1 font-bold">Este campo es obligatorio para finalizar la consulta.</p>}
-                    {diagnosis && diagnosis.trim() && (
-                        <div className="mt-2 flex items-center gap-2">
-                            {suggestedPathology ? (
-                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
-                                    <Sparkles className="w-3 h-3" /> Patología detectada: <strong>{suggestedPathology.name}</strong>
-                                    <span className="text-emerald-600 font-normal">(se auto-seleccionará en el siguiente paso)</span>
+            {/* Resumen de clasificación de epilepsia — visible y editable */}
+            {epilepsyDetected && (epilepsyType || epilepsyEtiologies.length > 0 || epilepsyCrisisTypes.length > 0) && (
+                <div className="p-4 bg-violet-50 border-2 border-violet-200 rounded-2xl space-y-2">
+                    <div className="flex items-center justify-between">
+                        <p className="text-xs font-bold text-violet-700 uppercase tracking-widest">
+                            Clasificación de Epilepsia
+                        </p>
+                        <button
+                            type="button"
+                            onClick={() => setShowEpilepsyModal(true)}
+                            className="text-xs font-bold text-violet-700 underline hover:text-violet-900"
+                        >
+                            Editar
+                        </button>
+                    </div>
+                    {epilepsyType && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[9px] font-bold text-violet-500 uppercase w-16">Tipo:</span>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-700 border border-violet-200">
+                                {epilepsyType}
+                            </span>
+                        </div>
+                    )}
+                    {epilepsyEtiologies.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[9px] font-bold text-violet-500 uppercase w-16">Etiologías:</span>
+                            {epilepsyEtiologies.map(e => (
+                                <span key={e} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-700 border border-violet-200">
+                                    {e}
                                 </span>
-                            ) : (
-                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-500 text-[11px] font-medium">
-                                    <Microscope className="w-3 h-3" /> Sin patología detectada — selecciona manualmente si aplica
+                            ))}
+                        </div>
+                    )}
+                    {epilepsyCrisisTypes.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[9px] font-bold text-violet-500 uppercase w-16">Crisis:</span>
+                            {epilepsyCrisisTypes.map(c => (
+                                <span key={c} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-700 border border-violet-200">
+                                    {c}
                                 </span>
-                            )}
+                            ))}
                         </div>
                     )}
                 </div>
-            </div>
-
-            {/* 2. RECETAS DE MEDICAMENTOS */}
-            <div className="space-y-6 bg-emerald-50/60 border border-emerald-200 rounded-2xl p-5">
-                <h4 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+            )}
+            {consultationType !== 'Reconsulta' && (
+            <section aria-label="Medicamentos que el paciente refiere tomar actualmente" className="rounded-2xl border-2 border-sky-300 bg-sky-50 p-5">
+                <div className="flex items-center gap-2">
+                    <Pill className="h-5 w-5 text-sky-800" />
+                    <h4 className="text-lg font-bold text-sky-950">Medicamentos que el paciente refiere tomar actualmente</h4>
+                </div>
+                <p className="mt-1 text-sm text-sky-900">Registro del paciente o residente. Confirme nombre, dosis y frecuencia antes de recetar; esta lista no agrega medicamentos a la receta.</p>
+                {reportedMedicationsError ? (
+                    <p role="alert" className="mt-3 text-sm font-semibold text-red-800">No se pudo cargar este registro. Vuelva a abrir la consulta.</p>
+                ) : !reportedPatient ? (
+                    <p className="mt-3 text-sm text-sky-800">Cargando medicamentos referidos…</p>
+                ) : currentReportedMedications.length === 0 ? (
+                    <p className="mt-3 rounded-xl border border-sky-200 bg-white p-3 text-sm text-slate-700">No hay medicamentos actuales registrados por el paciente o residente.</p>
+                ) : (
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                        {currentReportedMedications.map(item => (
+                            <div key={item.id} className="rounded-xl border border-sky-200 bg-white p-3">
+                                <p className="font-bold text-slate-900">{item.name}</p>
+                                <p className="mt-1 text-sm text-slate-700"><strong>Dosis:</strong> {item.dose || 'No indicada'}</p>
+                                <p className="text-sm text-slate-700"><strong>Frecuencia:</strong> {item.frequency || 'No indicada'}</p>
+                            </div>
+                        ))}
+                    </div>
+                )}
+                {reportedPatient && !Array.isArray(reportedPatient.reportedMedications) && currentReportedMedications.length > 0 && (
+                    <p className="mt-2 text-xs font-semibold text-amber-800">Registro anterior en texto libre; el residente aún no lo ha separado en medicamentos individuales.</p>
+                )}
+            </section>
+            )}
+            <div id="field-prescription" className="space-y-6 bg-emerald-50/60 border border-emerald-200 rounded-2xl p-5">
+                <h4 className="text-lg font-bold text-slate-800 flex flex-wrap items-center gap-2">
                     <div className="bg-emerald-600 text-white p-1.5 rounded-lg ring-2 ring-emerald-300 ring-offset-2 ring-offset-emerald-50 shadow-[0_0_0_3px_rgba(16,185,129,0.15)]"><Pill className="w-4 h-4" /></div>
-                    <span className="bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded-lg border border-emerald-200">2. Recetas de Medicamentos</span>
-                    <button type="button" onClick={addNewGroup}
-                        className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-sm">
-                        <Plus className="w-3.5 h-3.5" /> Agregar Receta
-                    </button>
+                    <span className="bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded-lg border border-emerald-200">Recetas de Medicamentos</span>
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+                        <button
+                            type="button"
+                            onClick={openPrescriptionPreview}
+                            disabled={!reportedPatient || previewLoading}
+                            title={!reportedPatient ? 'Cargando datos del paciente…' : 'Ver cómo quedará la receta en PDF'}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-800 shadow-sm transition hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            {previewLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />}
+                            Vista previa
+                        </button>
+                        <button type="button" onClick={addNewGroup}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-sm">
+                            <Plus className="w-3.5 h-3.5" /> Agregar Receta
+                        </button>
+                    </div>
                 </h4>
+
+                <section className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4" aria-label="Tratamiento de la última cita con receta">
+                    <div className="flex items-start gap-3">
+                        <History className="mt-0.5 h-5 w-5 shrink-0 text-indigo-700" />
+                        <div className="min-w-0 flex-1">
+                            <h5 className="font-bold text-indigo-950">Tratamiento de la última cita con medicamentos recetados</h5>
+                            {loadingPreviousPrescription ? (
+                                <p className="mt-2 flex items-center gap-2 text-sm text-indigo-800"><Loader2 className="h-4 w-4 animate-spin" />Buscando la última receta del paciente…</p>
+                            ) : previousPrescription ? (
+                                <>
+                                    <p className="mt-1 text-sm text-indigo-800">
+                                        Receta del {new Date(previousPrescription.date).toLocaleDateString('es-GT', { timeZone: 'America/Guatemala' })}. Seleccione por medicamento si mantiene la dosis o la ajusta; confirme la vigencia clínica antes de agregarlo.
+                                    </p>
+                                    <div className="mt-3 space-y-2">
+                                        {previousPrescription.items.map((item, index) => (
+                                            <div key={`${item.medId}-${item.name}-${index}`} className="flex flex-col gap-2 rounded-lg border border-indigo-100 bg-white p-3 sm:flex-row sm:items-center sm:justify-between">
+                                                <div className="min-w-0">
+                                                    <p className="font-semibold text-slate-900">{item.name}</p>
+                                                    <p className="text-sm text-slate-600">Dosis de la última receta: {item.dosage || 'Sin indicación registrada'}</p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => keepPreviousTreatment(item)}
+                                                    disabled={keptTreatmentKeys.has(item.medId || normalizeText(item.name))}
+                                                    className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-indigo-700 px-3 py-2 text-sm font-bold text-white shadow-sm transition hover:bg-indigo-800 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-indigo-700"
+                                                >
+                                                    <Pill className="h-4 w-4" /> {keptTreatmentKeys.has(item.medId || normalizeText(item.name)) ? 'Ya aplicado' : 'Mantener tratamiento'}
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </>
+                            ) : (
+                                <p className="mt-1 text-sm text-indigo-800">No hay una consulta previa finalizada con medicamentos recetados.</p>
+                            )}
+                        </div>
+                    </div>
+                </section>
 
                 {/* SHARED MEDICINE SEARCH */}
                 <div className="relative z-20 space-y-3" ref={containerRef}>
@@ -365,14 +712,6 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
                     <div className="flex items-center gap-2 p-1 bg-violet-50 rounded-xl w-fit border border-violet-100">
                         <button type="button" onClick={() => handleSearchModeChange('all')} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${searchMode === 'all' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`} title="Buscar por nombre, marca O molécula">🔍 Todo</button>
                         <button type="button" onClick={() => handleSearchModeChange('molecule')} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 ${searchMode === 'molecule' ? 'bg-white text-violet-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`} title="Buscar SOLO por principio activo (molécula)">🧪 Solo molécula</button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest self-center mr-1">Rápido:</span>
-                        {COMMON_MOLECULES.map(mol => (
-                            <button key={mol} type="button" onClick={() => handleQuickPickMolecule(mol)}
-                                className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 hover:bg-violet-100 text-slate-600 hover:text-violet-700 font-semibold border border-transparent hover:border-violet-200 transition-colors"
-                                title={`Buscar productos con ${mol}`}>{mol}</button>
-                        ))}
                     </div>
                     <div className="flex gap-2">
                         <div className="relative flex-1">
@@ -440,7 +779,7 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
                 </AnimatePresence>
 
                 {/* PRESCRIPTION GROUPS */}
-                <div className="space-y-6">
+                <div className="space-y-6" ref={prescriptionGroupsRef}>
                     <AnimatePresence>
                         {groupFields.map((groupField: any, groupIndex: number) => {
                             const groupData = watch(`prescriptionGroups.${groupIndex}`) as PrescriptionGroup;
@@ -487,11 +826,42 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
                                                         </div>
                                                         <div className="flex-1 w-full flex items-center gap-2">
                                                             <div className="flex-1">
+                                                                <label className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-slate-400">Indicaciones / Dosis / Duración</label>
                                                                 <input type="text" value={item.dosage || ''}
-                                                                    onChange={e => setValue(`prescriptionGroups.${groupIndex}.items.${itemIndex}.dosage`, e.target.value, { shouldDirty: true })}
+                                                                    onChange={e => {
+                                                                        const nextDosage = e.target.value;
+                                                                        setValue(`prescriptionGroups.${groupIndex}.items.${itemIndex}.dosage`, nextDosage, { shouldDirty: true });
+                                                                        if (item.previousDosage !== undefined) {
+                                                                            const decision = normalizeText(nextDosage.trim()) === normalizeText((item.previousDosage || '').trim()) ? 'maintained' : 'dose_adjusted';
+                                                                            setValue(`prescriptionGroups.${groupIndex}.items.${itemIndex}.treatmentDecision`, decision, { shouldDirty: true });
+                                                                        }
+                                                                    }}
                                                                     onBlur={() => handleCalculateRow(groupIndex, itemIndex)}
                                                                     placeholder="Indicaciones / Dosis / Duración"
                                                                     className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm text-slate-900 bg-white" />
+                                                                {item.treatmentDecision === 'maintained' && (
+                                                                    <p className="mt-1 flex items-center gap-1 text-xs font-semibold text-emerald-700"><CheckCircle2 className="h-3.5 w-3.5" />Mantiene su dosis de la última receta</p>
+                                                                )}
+                                                                {item.treatmentDecision === 'dose_adjusted' && (
+                                                                    <p className="mt-1 text-xs font-semibold text-amber-700">Dosis ajustada: {item.previousDosage || 'sin dosis previa'} → {item.dosage || 'sin dosis indicada'}</p>
+                                                                )}
+                                                            </div>
+                                                            <div className="w-24 shrink-0">
+                                                                <label className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-slate-400">Cantidad (uds.)</label>
+                                                                <input
+                                                                    type="number"
+                                                                    min={0.01}
+                                                                    step="any"
+                                                                    {...register(`prescriptionGroups.${groupIndex}.items.${itemIndex}.quantity`, {
+                                                                        setValueAs: (value) => {
+                                                                            const parsed = Number(value);
+                                                                            return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+                                                                        },
+                                                                        min: 0.01,
+                                                                    })}
+                                                                    title="Unidades totales de la receta. La IA la sugiere; puedes corregirla."
+                                                                    className="w-full px-2 py-2 rounded-lg border border-slate-200 focus:ring-2 focus:ring-emerald-500 outline-none text-sm font-bold text-slate-800 bg-white"
+                                                                />
                                                             </div>
                                                             <button type="button" onClick={() => removeItemFromGroup(groupIndex, itemIndex)}
                                                                 className="p-2 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition" title="Eliminar">
@@ -585,5 +955,119 @@ export const StepPrescription: React.FC<StepPrescriptionProps> = ({ currentUser 
                 </div>
             </div>
         </motion.div>
+
+        {/* --- MODAL: CLASIFICACIÓN DE EPILEPSIA --- */}
+        {showEpilepsyModal && (
+            <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[85vh] flex flex-col">
+                    <div className="bg-violet-50 px-6 py-4 border-b border-violet-100 flex justify-between items-center rounded-t-2xl">
+                        <h3 className="font-bold text-violet-900 text-lg flex items-center gap-2">
+                            <AlertTriangle className="w-5 h-5" />
+                            Clasificación de Epilepsia
+                        </h3>
+                        <button onClick={() => { if (epilepsyType) setShowEpilepsyModal(false); }} className="p-2 bg-white rounded-full text-violet-800/60 hover:text-red-500 hover:bg-red-50 transition border border-violet-100">
+                            <X className="w-5 h-5" />
+                        </button>
+                    </div>
+
+                    <div className="p-6 overflow-y-auto custom-scrollbar space-y-6">
+                        <div>
+                            <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-3 block">
+                                Tipo de Epilepsia <span className="text-red-500">*</span>
+                            </label>
+                            <div className="space-y-2">
+                                {EPILEPSY_TYPES.map(type => (
+                                    <label key={type} className={`flex items-center gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all ${epilepsyType === type ? 'border-violet-500 bg-violet-50' : 'border-slate-200 hover:border-violet-300'}`}>
+                                        <input type="radio" name="epilepsyType" value={type} checked={epilepsyType === type} onChange={e => { setEpilepsyType(e.target.value); setValue('epilepsyType', e.target.value); }} className="w-4 h-4 text-violet-600" />
+                                        <span className="text-sm font-medium text-slate-700">{type}</span>
+                                    </label>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={() => { setEpilepsyType(NOT_ASSIGNABLE); setValue('epilepsyType', NOT_ASSIGNABLE); }}
+                                  className={`w-full flex items-center gap-3 p-3 rounded-xl border-2 border-dashed transition-all ${epilepsyType === NOT_ASSIGNABLE ? 'border-slate-500 bg-slate-50' : 'border-slate-300 hover:border-slate-400'}`}
+                                >
+                                  <input type="radio" readOnly checked={epilepsyType === NOT_ASSIGNABLE} className="w-4 h-4 text-slate-600" />
+                                  <span className="text-sm font-medium text-slate-600">{NOT_ASSIGNABLE}</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-3 block">
+                                Etiologías <span className="text-red-500">*</span>
+                            </label>
+                            <div className="flex flex-wrap gap-2">
+                                {EPILEPSY_ETIOLOGIES.map(eti => (
+                                    <button key={eti} type="button" onClick={() => { const next = epilepsyEtiologies.includes(eti) ? epilepsyEtiologies.filter(e => e !== eti) : [...epilepsyEtiologies, eti]; setEpilepsyEtiologies(next); setValue('epilepsyEtiologies', next); }} className={`px-3 py-1.5 rounded-full text-xs font-bold border transition-all ${epilepsyEtiologies.includes(eti) ? 'bg-violet-100 border-violet-300 text-violet-700' : 'bg-white border-slate-200 text-slate-600 hover:border-violet-300'}`}>
+                                        {eti}
+                                    </button>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={() => { setEpilepsyEtiologies([NOT_ASSIGNABLE]); setValue('epilepsyEtiologies', [NOT_ASSIGNABLE]); }}
+                                  className={`px-3 py-1.5 rounded-full text-xs font-bold border-2 border-dashed transition-all ${epilepsyEtiologies.includes(NOT_ASSIGNABLE) ? 'bg-slate-100 border-slate-400 text-slate-600' : 'bg-white border-slate-300 text-slate-500 hover:border-slate-400'}`}
+                                >
+                                  {NOT_ASSIGNABLE}
+                                </button>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-3 block">
+                                Tipos de Crisis <span className="text-red-500">*</span>
+                            </label>
+                            <div className="flex flex-wrap gap-2">
+                                {EPILEPSY_CRISIS_TYPES.map(crisis => (
+                                    <button key={crisis} type="button" onClick={() => { const next = epilepsyCrisisTypes.includes(crisis) ? epilepsyCrisisTypes.filter(c => c !== crisis) : [...epilepsyCrisisTypes, crisis]; setEpilepsyCrisisTypes(next); setValue('epilepsyCrisisTypes', next); }} className={`px-3 py-1.5 rounded-full text-xs font-bold border transition-all ${epilepsyCrisisTypes.includes(crisis) ? 'bg-violet-100 border-violet-300 text-violet-700' : 'bg-white border-slate-200 text-slate-600 hover:border-violet-300'}`}>
+                                        {crisis}
+                                    </button>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={() => { setEpilepsyCrisisTypes([NOT_ASSIGNABLE]); setValue('epilepsyCrisisTypes', [NOT_ASSIGNABLE]); }}
+                                  className={`px-3 py-1.5 rounded-full text-xs font-bold border-2 border-dashed transition-all ${epilepsyCrisisTypes.includes(NOT_ASSIGNABLE) ? 'bg-slate-100 border-slate-400 text-slate-600' : 'bg-white border-slate-300 text-slate-500 hover:border-slate-400'}`}
+                                >
+                                  {NOT_ASSIGNABLE}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Validación: todas las secciones son obligatorias */}
+                    {!epilepsyType || epilepsyEtiologies.length === 0 || epilepsyCrisisTypes.length === 0 ? (
+                      <p className="px-6 pt-3 text-[11px] font-bold text-red-600">Complete todas las secciones o marque "No asignable" para continuar.</p>
+                    ) : null}
+                    <div className="px-6 py-4 border-t border-slate-100 flex items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => { setEpilepsyType(NOT_ASSIGNABLE); setEpilepsyEtiologies([NOT_ASSIGNABLE]); setEpilepsyCrisisTypes([NOT_ASSIGNABLE]); setValue('epilepsyType', NOT_ASSIGNABLE); setValue('epilepsyEtiologies', [NOT_ASSIGNABLE]); setValue('epilepsyCrisisTypes', [NOT_ASSIGNABLE]); }}
+                        className="px-4 py-2 text-sm font-bold rounded-xl border-2 border-dashed border-slate-300 text-slate-600 hover:border-slate-400 hover:bg-slate-50 transition-colors"
+                      >
+                        Marcar todo como no asignable
+                      </button>
+                      <div className="flex gap-3">
+                        <button onClick={() => { if (epilepsyType) setShowEpilepsyModal(false); }} className="px-4 py-2 text-sm font-bold rounded-xl text-slate-500 hover:bg-slate-100 transition-colors">
+                            Cancelar
+                        </button>
+                        <button onClick={() => { if (epilepsyType) setShowEpilepsyModal(false); }} disabled={!epilepsyType || epilepsyEtiologies.length === 0 || epilepsyCrisisTypes.length === 0} className="px-6 py-2 text-sm font-bold rounded-xl bg-violet-600 text-white hover:bg-violet-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                            Guardar
+                        </button>
+                      </div>
+                    </div>
+                </div>
+            </div>
+        )}
+
+        <PrescriptionPreviewModal
+          open={previewOpen}
+          onClose={closePrescriptionPreview}
+          onRetry={openPrescriptionPreview}
+          pdfUrl={previewUrl}
+          loading={previewLoading}
+          error={previewError}
+          patientName={reportedPatient?.fullName}
+        />
+        </>
     );
 };

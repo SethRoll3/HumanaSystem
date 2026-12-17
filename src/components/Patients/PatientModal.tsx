@@ -9,6 +9,7 @@ import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { logAuditAction } from '../../services/auditService';
 import { checkPatientDuplicates, createPatient } from '../../services/patientService';
+import { userService } from '../../services/userService';
 
 interface PatientModalProps {
   isOpen: boolean;
@@ -57,6 +58,7 @@ const calculateBirthDateFromAge = (ageStr: string) => {
 
 interface PersonalDataProps {
   fullName?: string;
+  preferredName?: string;
   dpi?: string;
   isMinor?: boolean;
   billingCode?: string;
@@ -71,7 +73,7 @@ interface PersonalDataProps {
 }
 
 const PersonalDataSection = React.memo(({ 
-  fullName, dpi, isMinor, billingCode, occupation, phone, email, age, birthDate, gender, onChange, onMultiChange 
+  fullName, preferredName, dpi, isMinor, billingCode, occupation, phone, email, age, birthDate, gender, onChange, onMultiChange 
 }: PersonalDataProps) => {
   return (
     <>
@@ -79,6 +81,10 @@ const PersonalDataSection = React.memo(({
       <div className="md:col-span-2">
         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Nombre del Paciente <span className="text-red-500">*</span></label>
         <input required className="w-full p-4 bg-white border border-slate-200 rounded-2xl text-lg font-bold" value={fullName || ''} onChange={e => onChange('fullName', e.target.value)} placeholder="Nombre Completo" />
+      </div>
+      <div className="md:col-span-2">
+        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Nombre habitual <span className="text-slate-400 font-semibold normal-case">(opcional)</span></label>
+        <input className="w-full p-4 bg-white border border-slate-200 rounded-2xl" value={preferredName || ''} onChange={e => onChange('preferredName', e.target.value)} placeholder="Cómo le gusta que le llamen" />
       </div>
       <div>
         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block flex items-center gap-2">
@@ -189,15 +195,18 @@ const AddressSection = React.memo(({ address, onAddressChange }: AddressProps) =
 
 interface ClinicalDataProps {
   careCenter?: string;
+  currentMedications?: string;
   previousTreatment?: string;
   previousTreatmentDetail?: string;
   referralChannel?: string;
+  assignedAsistenteId?: string;
+  asistentes: UserProfile[];
   onChange: (field: keyof Patient, value: any) => void;
   onMultiChange: (updates: Partial<Patient>) => void;
 }
 
 const ClinicalDataSection = React.memo(({ 
-  careCenter, previousTreatment, previousTreatmentDetail, referralChannel, onChange, onMultiChange 
+  careCenter, currentMedications, previousTreatment, previousTreatmentDetail, referralChannel, assignedAsistenteId, asistentes, onChange, onMultiChange
 }: ClinicalDataProps) => {
   return (
     <>
@@ -225,6 +234,11 @@ const ClinicalDataSection = React.memo(({
           <option value="Hospital Nacional">Hospital Nacional</option>
         </select>
       </div>
+      <div className="md:col-span-2">
+        <label className="text-sm font-semibold text-slate-700 mb-2 block">Medicamentos actuales (referidos por el paciente)</label>
+        <textarea className="w-full p-4 bg-white border border-slate-200 rounded-2xl text-slate-900" rows={3} value={currentMedications || ''} onChange={e => onChange('currentMedications', e.target.value)} placeholder="Escribe los medicamentos como los menciona el paciente; incluye dosis y frecuencia si las conoce." />
+        <p className="mt-1 text-xs text-slate-500">El doctor debe confirmar esta información durante la consulta.</p>
+      </div>
       {previousTreatment === 'IGSS' && (
         <div>
           <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Detalle IGSS</label>
@@ -249,6 +263,13 @@ const ClinicalDataSection = React.memo(({
           <option value="TELEVISIÓN">TELEVISIÓN</option>
           <option value="MEDIOS IMPRESOS">MEDIOS IMPRESOS</option>
           <option value="REFERENCIA DE HOSPITAL NACIONAL">REFERENCIA DE HOSPITAL NACIONAL</option>
+        </select>
+      </div>
+      <div>
+        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">Asistente de Acompañamiento (opcional)</label>
+        <select className="w-full p-4 bg-white border border-slate-200 rounded-2xl outline-none focus:ring-2 focus:ring-brand-500 text-slate-900" value={assignedAsistenteId || ''} onChange={e => onChange('assignedAsistenteId', e.target.value || undefined)}>
+          <option value="">-- Sin asignar --</option>
+          {asistentes.map(a => <option key={a.uid} value={a.uid}>{a.name}</option>)}
         </select>
       </div>
     </>
@@ -406,6 +427,7 @@ export const PatientModal: React.FC<PatientModalProps> = ({
   const [formValues, setFormValues] = useState<Partial<Patient>>({});
   const [isSaving, setIsSaving] = useState(false);
   const [isNoResponsible, setIsNoResponsible] = useState(false);
+  const [asistentes, setAsistentes] = useState<UserProfile[]>([]);
   const [patientFiles, setPatientFiles] = useState<File[]>([]);
   const [existingFiles, setExistingFiles] = useState<PatientFile[]>([]);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -444,6 +466,23 @@ export const PatientModal: React.FC<PatientModalProps> = ({
       setPhotoMimeType('image/jpeg');
     }
   }, [patient, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const loadAsistentes = async () => {
+      try {
+        const users = await userService.getAllUsers();
+        if (!cancelled) {
+          setAsistentes(users.filter(u => u.role === 'asistente' && u.isActive !== false));
+        }
+      } catch (e) {
+        console.error('Error loading asistentes:', e);
+      }
+    };
+    loadAsistentes();
+    return () => { cancelled = true; };
+  }, [isOpen]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -645,6 +684,7 @@ export const PatientModal: React.FC<PatientModalProps> = ({
         // CREACIÓN
         if (!finalPayload.billingCode) delete finalPayload.billingCode;
         if (!finalPayload.dpi) delete finalPayload.dpi;
+        if (!finalPayload.assignedAsistenteId) delete finalPayload.assignedAsistenteId;
         
         // Add creator info
         finalPayload.createdByEmail = currentUser.email || '';
@@ -694,6 +734,7 @@ export const PatientModal: React.FC<PatientModalProps> = ({
             
             <PersonalDataSection 
               fullName={formValues.fullName}
+              preferredName={formValues.preferredName}
               dpi={formValues.dpi}
               isMinor={formValues.isMinor}
               billingCode={formValues.billingCode}
@@ -798,9 +839,12 @@ export const PatientModal: React.FC<PatientModalProps> = ({
 
             <ClinicalDataSection 
               careCenter={formValues.careCenter}
+              currentMedications={formValues.currentMedications}
               previousTreatment={formValues.previousTreatment}
               previousTreatmentDetail={formValues.previousTreatmentDetail}
               referralChannel={formValues.referralChannel}
+              assignedAsistenteId={formValues.assignedAsistenteId}
+              asistentes={asistentes}
               onChange={handleChange}
               onMultiChange={handleMultiChange}
             />

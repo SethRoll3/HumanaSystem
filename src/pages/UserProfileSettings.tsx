@@ -4,11 +4,12 @@ import { useState, useRef, useEffect } from 'react';
 import { UserProfile } from '../types.ts';
 import { motion } from 'framer-motion';
 // Fixed import to include UploadCloud, Eye, EyeOff
-import { User, Shield, Key, Mail, Save, Loader2, Lock, BadgeCheck, FileKey, Trash2, CheckCircle, UploadCloud, Eye, EyeOff } from 'lucide-react';
+import { User, Shield, Key, KeyRound, Mail, Save, Loader2, Lock, BadgeCheck, FileKey, Trash2, CheckCircle, UploadCloud, Eye, EyeOff } from 'lucide-react';
 import { updateEmail, updatePassword, getAuth } from 'firebase/auth';
 import { doc, updateDoc } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { db, storage } from '../firebase/config.ts';
+import { db, functions, storage } from '../firebase/config.ts';
 import { toast } from 'sonner';
 import { logAuditAction } from '../services/auditService.ts';
 // @ts-ignore
@@ -40,6 +41,8 @@ export const UserProfileSettings: React.FC<UserProfileSettingsProps> = ({ user }
     const [email, setEmail] = useState(user.email);
     const [newPassword, setNewPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
+    // Código de autorización (solo admins) — T2
+    const [authCode, setAuthCode] = useState('');
 
     const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -48,15 +51,32 @@ export const UserProfileSettings: React.FC<UserProfileSettingsProps> = ({ user }
         setCertData(user.digitalCertData || null);
     }, [user.digitalCertData]);
 
+    useEffect(() => {
+        let active = true;
+        setAuthCode('');
+        if (user.role !== 'admin') return () => { active = false; };
+        httpsCallable(functions, 'getMyTransferAuthorizationCode')({})
+            .then(result => {
+                if (active) setAuthCode((result.data as { code?: string }).code || '');
+            })
+            .catch(error => {
+                console.error('Error loading transfer authorization code:', error);
+                if (active) toast.error('No se pudo cargar el código de autorización.');
+            });
+        return () => { active = false; };
+    }, [user.uid, user.role]);
+
 
     const handleSaveProfile = async (e: React.FormEvent) => {
         e.preventDefault();
         setIsLoadingProfile(true);
         try {
             const userRef = doc(db, 'users', user.uid);
-            await updateDoc(userRef, {
-                name: name
-            });
+            const updatePayload: any = { name };
+            if (user.role === 'admin') {
+                await httpsCallable(functions, 'setMyTransferAuthorizationCode')({ code: authCode.trim() });
+            }
+            await updateDoc(userRef, updatePayload);
             
             await logAuditAction(user.email, "ACTUALIZACION_PERFIL", `Datos públicos actualizados. Nombre: ${name}`);
 
@@ -269,6 +289,27 @@ export const UserProfileSettings: React.FC<UserProfileSettingsProps> = ({ user }
                                             ))}
                                         </div>
                                     </div>
+                                </div>
+                            )}
+
+                            {/* T2: Código de autorización único (solo admins) */}
+                            {user.role === 'admin' && (
+                                <div>
+                                    <label className="text-[10px] font-bold text-amber-600 uppercase tracking-widest mb-2 block flex items-center gap-1.5">
+                                        <KeyRound className="w-3 h-3" /> Código de Autorización (Alfanumérico)
+                                    </label>
+                                    <input
+                                        type="text"
+                                        value={authCode}
+                                        onChange={e => setAuthCode(e.target.value)}
+                                        placeholder="Ej: MI-CODIGO-2026"
+                                        maxLength={30}
+                                        className="w-full p-4 bg-amber-50 border-2 border-amber-200 rounded-2xl text-slate-800 font-mono font-bold outline-none focus:ring-2 focus:ring-amber-500 transition-all text-sm md:text-base"
+                                    />
+                                    <p className="text-[10px] text-amber-600 mt-2 ml-1">
+                                        Este código se usa para autorizar que una consulta de transferencia inmediata sea <strong>gratis</strong>.
+                                        Solo usted puede verlo. Puede definirlo con sus iniciales, DPI, fecha, etc.
+                                    </p>
                                 </div>
                             )}
                             

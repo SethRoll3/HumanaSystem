@@ -5,12 +5,15 @@ import { db, storage } from '../../firebase/config.ts';
 import { doc, updateDoc, arrayUnion } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { appointmentService } from '../../services/appointmentService';
+import { toast } from 'sonner';
+import { hasCompleteNurseVitals } from '../../utils/nurseVitalsPolicy';
 
 interface ResidentIntakeModalProps {
   isOpen: boolean;
   onClose: () => void;
   patient: Patient;
   appointmentId?: string;
+  requireVitals?: boolean;
   currentUser: UserProfile;
   onSaveComplete?: () => Promise<void> | void;
 }
@@ -20,6 +23,7 @@ export const ResidentIntakeModal: React.FC<ResidentIntakeModalProps> = ({
   onClose,
   patient,
   appointmentId,
+  requireVitals = false,
   currentUser,
   onSaveComplete
 }) => {
@@ -96,6 +100,11 @@ export const ResidentIntakeModal: React.FC<ResidentIntakeModalProps> = ({
       temperature
     ].some(value => value.trim());
 
+    if (requireVitals && !hasCompleteNurseVitals({ peso: weight, p_a: bloodPressure, fr: respiratoryRate, fc: heartRate, sat: oxygenSaturation, temp: temperature })) {
+      toast.error('Complete los seis signos vitales antes de finalizar enfermería.');
+      return;
+    }
+
     if (!observations.trim() && selectedFiles.length === 0 && !hasVitals) {
       onClose();
       return;
@@ -142,6 +151,23 @@ export const ResidentIntakeModal: React.FC<ResidentIntakeModalProps> = ({
 
       if (Object.keys(updates).length > 0) {
         await updateDoc(patientRef, updates);
+      }
+
+      if (appointmentId && hasVitals) {
+        await updateDoc(doc(db, 'appointments', appointmentId), {
+          nurseVitals: {
+            values: {
+              ...(weight.trim() && { peso: weight.trim() }),
+              ...(bloodPressure.trim() && { p_a: bloodPressure.trim() }),
+              ...(respiratoryRate.trim() && { fr: respiratoryRate.trim() }),
+              ...(heartRate.trim() && { fc: heartRate.trim() }),
+              ...(oxygenSaturation.trim() && { sat: oxygenSaturation.trim() }),
+              ...(temperature.trim() && { temp: temperature.trim() }),
+            },
+            recordedAt: Date.now(),
+            recordedBy: currentUser.name,
+          }
+        });
       }
 
       // Actualizar estado de la cita a resident_intake
@@ -289,6 +315,7 @@ export const ResidentIntakeModal: React.FC<ResidentIntakeModalProps> = ({
 
           <div className="bg-white rounded-2xl border border-amber-200 p-4 shadow-sm space-y-4">
             <h3 className="text-xs font-bold text-amber-700 uppercase tracking-wide mb-1">Observaciones y signos vitales</h3>
+            {requireVitals && <p role="note" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-900">Para esta especialidad, complete los seis signos vitales antes de guardar: peso, presión arterial, frecuencia respiratoria, frecuencia cardíaca, saturación y temperatura.</p>}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
                 <Scale className="w-4 h-4 text-amber-600" />

@@ -1,8 +1,13 @@
 import * as React from 'react';
 import { useState, useEffect } from 'react';
 import { useFormContext } from 'react-hook-form';
+import { doc, updateDoc } from 'firebase/firestore';
+import { toast } from 'sonner';
 import { Share2, FileText, CheckSquare, Square, Stethoscope, X, FlaskConical, StickyNote, Trash2, ArrowDownCircle, Microscope, PenTool, BadgeCheck, ChevronDown, ChevronRight, CheckCircle2, XCircle, ListChecks, Sparkles, Eye, Lock } from 'lucide-react';
-import { Pathology, ReferralGroup, Patient } from '../../types.ts';
+import { Pathology, ReferralGroup, Patient, ResonanceOrder, EegOrder } from '../../types.ts';
+import { db } from '../../firebase/config.ts';
+import { SpecialExamOrderModal } from './SpecialExamOrderModal';
+import { createEegOrder, createResonanceOrder, reconcileProfileOrders } from '../../utils/specialExamOrders';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ExamValidationModal } from './ExamValidationModal';
 import { DiagnosticProfile, ALL_PROFILES, LAB_SUBCATEGORIES, suggestProfileForPathology } from '../../data/diagnosticProfiles';
@@ -12,9 +17,9 @@ interface StepExamsProps {
     userSpecialties?: string[];
     patient?: Patient | null;
     appointmentType?: 'Nueva' | 'Reconsulta';
+    currentConsultationId?: string;
 }
 
-import { EG_DURATIONS } from '../../constants';
 
 const OPTIONAL_EXAMS_TYPES = ['Otros'];
 
@@ -22,7 +27,7 @@ const normalizeText = (text: string) => {
   return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 };
 
-export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, appointmentType }) => {
+export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, appointmentType, currentConsultationId }) => {
   const { register, watch, setValue, getValues } = useFormContext();
 
   const [dbProfiles, setDbProfiles] = useState<DiagnosticProfileDoc[]>([]);
@@ -37,6 +42,8 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
   const [validationModalOpen, setValidationModalOpen] = useState(false);
   const [dismissedExamSignature, setDismissedExamSignature] = useState('');
   const [pathologies, setPathologies] = useState<Pathology[]>([]);
+  const [specialOrderModal, setSpecialOrderModal] = useState<{ kind: 'resonance' | 'eeg'; index?: number } | null>(null);
+  const [removingOrder, setRemovingOrder] = useState<string | null>(null);
 
   const referralGroups: ReferralGroup[] = watch('referralGroups') || [];
   const resonanceOrders = watch('resonanceOrders') || [];
@@ -310,17 +317,9 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
     optionalExams.forEach((exam: string) => allExams.push(exam));
     const unique = Array.from(new Set(allExams));
     const resonanceExams = unique.filter(exam => normalizeText(exam).includes('resonancia'));
-    if (resonanceExams.length === 0) {
-      if (resonanceOrders.length > 0) setValue('resonanceOrders', undefined);
-      return;
-    }
-    const currentOrders = (getValues('resonanceOrders') || []) as any[];
-    const validOrders = currentOrders.filter(order => order.examName && resonanceExams.includes(order.examName));
-    const missingOrders = resonanceExams.filter(exam => !validOrders.some(order => order.examName === exam));
-    setValue('resonanceOrders', [
-      ...validOrders,
-      ...missingOrders.map(exam => ({ examName: exam, probableDiagnosis: '', attentionNotes: '', sendResultsTo: 'Oficinas Zona 10' }))
-    ], { shouldDirty: false });
+    const currentOrders = (getValues('resonanceOrders') || []) as ResonanceOrder[];
+    const nextOrders = reconcileProfileOrders(currentOrders, resonanceExams, exam => createResonanceOrder(exam, 'profile'));
+    if (nextOrders.length !== currentOrders.length || nextOrders.some((order, index) => order !== currentOrders[index])) setValue('resonanceOrders', nextOrders, { shouldDirty: false });
   }, [referralGroups, selectedOptionals, otherExamsText]);
 
   // EEG orders sync
@@ -335,26 +334,9 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
       return norm.includes('eeg') || norm.includes('electroencefalograma')
         || norm.includes('videoencefalograma') || norm.includes('videoeeg');
     });
-    if (eegExams.length === 0) {
-      if (eegOrders.length > 0) setValue('eegOrders', undefined);
-      return;
-    }
-    const currentOrders = (getValues('eegOrders') || []) as any[];
-    const validOrders = currentOrders.filter(order => order.examName && eegExams.includes(order.examName));
-    const missingOrders = eegExams.filter(exam => !validOrders.some(order => order.examName === exam));
-    setValue('eegOrders', [
-      ...validOrders,
-      ...missingOrders.map(exam => ({
-        examName: exam, probableDiagnosis: '', duration: EG_DURATIONS[1],
-        cctcg: false, cpc: false, cpcSecGeneralizadas: false,
-        ausencias: false, crisisMioclonicas: false, crisisEstaticas: false,
-        specialIndications: '', medicatedWith: '',
-        videoMonitoringHours: '', videoMonitoringSleepDeprivation: 'No',
-        ictalVideoHours: '', ictalSleepDeprivation: 'No',
-        spikeDetection64: false, spikeDetection128: false,
-        spikeDetectionHours: '', p300: false
-      }))
-    ], { shouldDirty: false });
+    const currentOrders = (getValues('eegOrders') || []) as EegOrder[];
+    const nextOrders = reconcileProfileOrders(currentOrders, eegExams, exam => createEegOrder(exam, 'profile'));
+    if (nextOrders.length !== currentOrders.length || nextOrders.some((order, index) => order !== currentOrders[index])) setValue('eegOrders', nextOrders, { shouldDirty: false });
   }, [referralGroups, selectedOptionals, otherExamsText]);
 
   // Auto-open validation modal
@@ -378,19 +360,38 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
     }
   }, [referralGroups, validationModalOpen, dismissedExamSignature, getValues]);
 
-  const allExams = (() => {
-    const list: string[] = [];
-    referralGroups.forEach(group => (group.exams ?? []).forEach(exam => list.push(exam)));
-    const optionalExams = getValues('exams') || [];
-    optionalExams.forEach((exam: string) => list.push(exam));
-    return Array.from(new Set(list));
-  })();
-  const resonanceExams = allExams.filter(exam => normalizeText(exam).includes('resonancia'));
-  const eegExams = allExams.filter(exam => {
-    const norm = normalizeText(exam).replace(/[^a-z0-9]/g, '');
-    return norm.includes('eeg') || norm.includes('electroencefalograma')
-      || norm.includes('videoencefalograma') || norm.includes('videoeeg');
-  });
+  const saveSpecialOrder = async (order: ResonanceOrder | EegOrder): Promise<boolean> => {
+    if (!specialOrderModal || !currentConsultationId) return false;
+    const field = specialOrderModal.kind === 'resonance' ? 'resonanceOrders' : 'eegOrders';
+    const existing = [...(getValues(field) || [])] as (ResonanceOrder | EegOrder)[];
+    const next = [...existing];
+    if (specialOrderModal.index === undefined) next.push(order);
+    else next[specialOrderModal.index] = order;
+    try {
+      await updateDoc(doc(db, 'consultations', currentConsultationId), { [field]: next });
+      setValue(field, next, { shouldDirty: true });
+      toast.success('Orden guardada en la consulta.');
+      return true;
+    } catch (error) {
+      console.error('No se pudo guardar la orden especial', error);
+      return false;
+    }
+  };
+
+  const removeSpecialOrder = async (kind: 'resonance' | 'eeg', index: number) => {
+    if (!currentConsultationId) return;
+    const field = kind === 'resonance' ? 'resonanceOrders' : 'eegOrders';
+    const next = ((getValues(field) || []) as (ResonanceOrder | EegOrder)[]).filter((_, position) => position !== index);
+    setRemovingOrder(`${kind}-${index}`);
+    try {
+      await updateDoc(doc(db, 'consultations', currentConsultationId), { [field]: next });
+      setValue(field, next, { shouldDirty: true });
+      toast.success('Orden eliminada de la consulta.');
+    } catch (error) {
+      console.error('No se pudo eliminar la orden especial', error);
+      toast.error('No se pudo eliminar la orden.');
+    } finally { setRemovingOrder(null); }
+  };
 
   // --- OPTIONAL CATEGORIES LOGIC ---
   const toggleOptionalCategory = (type: string) => {
@@ -576,7 +577,7 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
             <h3 className="text-xl font-semibold text-slate-800">Exámenes de Diagnóstico</h3>
             <span className="text-xs text-slate-400 font-medium bg-slate-100 px-2 py-0.5 rounded ml-2">Opcional</span>
         </div>
-        <span className="text-sm font-medium text-brand-600 bg-brand-50 px-3 py-1 rounded-full">Paso 2 de 4</span>
+        <span className="text-sm font-medium text-brand-600 bg-brand-50 px-3 py-1 rounded-full">Paso 3 de 4</span>
        </div>
 
        {/* PATHOLOGY BADGE */}
@@ -646,6 +647,30 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
          )}
        </div>
 
+       {/* ÓRDENES ESPECIALES: se pueden agregar sin elegir un perfil. */}
+       <section aria-label="Órdenes de resonancia y EEG" className="space-y-4 rounded-2xl border border-violet-200 bg-violet-50/40 p-5">
+         <div>
+           <h4 className="text-lg font-bold text-slate-900">Resonancia y EEG</h4>
+           <p className="text-sm text-slate-600">Cree cada orden por separado. Puede añadir tantas como necesite.</p>
+         </div>
+         <div className="flex flex-wrap gap-3">
+           <button type="button" onClick={() => setSpecialOrderModal({ kind: 'resonance' })} className="rounded-xl bg-indigo-700 px-4 py-3 font-bold text-white hover:bg-indigo-800">+ Agregar resonancia</button>
+           <button type="button" onClick={() => setSpecialOrderModal({ kind: 'eeg' })} className="rounded-xl bg-emerald-700 px-4 py-3 font-bold text-white hover:bg-emerald-800">+ Agregar EEG / Super EEG</button>
+         </div>
+         {(resonanceOrders.length > 0 || eegOrders.length > 0) && <div className="grid gap-3 md:grid-cols-2">
+           {([['resonance', resonanceOrders], ['eeg', eegOrders]] as const).flatMap(([kind, orders]) => orders.map((order: ResonanceOrder | EegOrder, index: number) => (
+             <div key={order.id || `${kind}-${index}`} className="rounded-xl border border-slate-200 bg-white p-4">
+               <p className="font-bold text-slate-900">{order.examName || (kind === 'eeg' ? 'EEG' : 'Resonancia')} #{index + 1}</p>
+               <p className="mt-1 text-sm text-slate-600">{order.probableDiagnosis || 'Diagnóstico pendiente'}{kind === 'eeg' && (order as EegOrder).duration ? ` · ${(order as EegOrder).duration}` : ''}</p>
+               <div className="mt-3 flex gap-3">
+                 <button type="button" onClick={() => setSpecialOrderModal({ kind, index })} className="text-sm font-bold text-indigo-700 hover:underline">Editar</button>
+                 <button type="button" disabled={removingOrder === `${kind}-${index}`} onClick={() => removeSpecialOrder(kind, index)} className="text-sm font-bold text-red-700 hover:underline disabled:opacity-50">Eliminar</button>
+               </div>
+             </div>
+           )))}
+         </div>}
+       </section>
+
        {/* SECTION 3: OTROS EXÁMENES */}
        <div>
          <div className="flex items-center gap-2 mb-4">
@@ -664,7 +689,7 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
 
        {/* SELECTED GROUPS SUMMARY */}
        {referralGroups.length > 0 && (
-           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="border-t-2 border-slate-100 pt-6">
+           <motion.div id="field-exams" initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="border-t-2 border-slate-100 pt-6">
                 <h4 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
                     <FlaskConical className="w-5 h-5 text-brand-600" />
                     Resumen de Solicitudes
@@ -714,133 +739,6 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
            </motion.div>
        )}
 
-       {/* RESONANCE & EEG ORDERS */}
-       <div className="grid grid-cols-1 gap-6 pt-6 border-t border-slate-100">
-            {(resonanceExams.length > 0 || eegExams.length > 0) && (
-                <div className="grid grid-cols-1 gap-6">
-                    {resonanceExams.length > 0 && (
-                        <div className="rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-slate-50 to-white p-5 shadow-sm space-y-4">
-                            <div className="flex items-center justify-between gap-3">
-                                <div className="flex items-center gap-2 text-indigo-700 font-bold">
-                                    <BadgeCheck className="w-5 h-5" />
-                                    <h4>Órdenes de Resonancia Magnética</h4>
-                                </div>
-                                <button type="button" onClick={() => {
-                                    if (resonanceExams.length === 0) return;
-                                    setValue('resonanceOrders', [...(resonanceOrders || []),
-                                        { examName: resonanceExams[0], probableDiagnosis: '', attentionNotes: '', sendResultsTo: 'Oficinas Zona 10' }]);
-                                }} className="text-xs font-bold text-indigo-600 hover:text-indigo-700">Agregar orden</button>
-                            </div>
-                            <div className="space-y-4">
-                                {resonanceOrders.map((order: any, index: number) => (
-                                    <div key={`res-${index}`} className="bg-white border border-indigo-100 rounded-xl p-4 space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <p className="text-xs font-bold text-indigo-500 uppercase">Orden #{index + 1}</p>
-                                            <button type="button" onClick={() => setValue('resonanceOrders', resonanceOrders.filter((_: any, i: number) => i !== index))}
-                                                className="text-[11px] font-bold text-red-500 hover:text-red-600">Eliminar</button>
-                                        </div>
-                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                            <div className="space-y-1">
-                                                <label className="text-xs font-bold text-slate-500 uppercase tracking-widest">Tipo de Resonancia</label>
-                                                <input list={`resonance-options-${index}`} {...register(`resonanceOrders.${index}.examName`)}
-                                                    className="w-full px-3 py-2 rounded-lg border text-sm text-slate-700 focus:outline-none focus:ring-2 bg-white border-indigo-200 focus:ring-indigo-200 focus:border-indigo-500" placeholder="Seleccione o escriba" />
-                                                <datalist id={`resonance-options-${index}`}>{resonanceExams.map(exam => <option key={exam} value={exam} />)}</datalist>
-                                            </div>
-                                            <div className="space-y-1">
-                                                <label className="text-xs font-bold text-slate-500 uppercase tracking-widest">Diagnóstico probable</label>
-                                                <input {...register(`resonanceOrders.${index}.probableDiagnosis`)}
-                                                    className="w-full px-3 py-2 rounded-lg border text-sm text-slate-700 focus:outline-none focus:ring-2 border-indigo-200 focus:ring-indigo-200 focus:border-indigo-500" placeholder="Diagnóstico probable" />
-                                            </div>
-                                        </div>
-                                        <div className="space-y-1">
-                                            <label className="text-xs font-bold text-slate-500 uppercase tracking-widest">Poner especial atención en</label>
-                                            <textarea rows={2} {...register(`resonanceOrders.${index}.attentionNotes`)}
-                                                className="w-full px-3 py-2 rounded-lg border text-sm text-slate-700 focus:outline-none focus:ring-2 border-indigo-200 focus:ring-indigo-200 focus:border-indigo-500" placeholder="Ej: lesiones temporales..." />
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
-                    {eegExams.length > 0 && (
-                        <div className="rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50 via-slate-50 to-white p-5 shadow-sm space-y-4">
-                            <div className="flex items-center justify-between gap-3">
-                                <div className="flex items-center gap-2 text-emerald-700 font-bold">
-                                    <BadgeCheck className="w-5 h-5" />
-                                    <h4>Órdenes EEG / Video EEG</h4>
-                                </div>
-                                <button type="button" onClick={() => {
-                                    if (eegExams.length === 0) return;
-                                    setValue('eegOrders', [...(eegOrders || []), {
-                                        examName: eegExams[0], probableDiagnosis: '', duration: EG_DURATIONS[1],
-                                        cctcg: false, cpc: false, cpcSecGeneralizadas: false,
-                                        ausencias: false, crisisMioclonicas: false, crisisEstaticas: false,
-                                        specialIndications: '', medicatedWith: '',
-                                        videoMonitoringHours: '', videoMonitoringSleepDeprivation: 'No',
-                                        ictalVideoHours: '', ictalSleepDeprivation: 'No',
-                                        spikeDetection64: false, spikeDetection128: false,
-                                        spikeDetectionHours: '', p300: false
-                                    }]);
-                                }} className="text-xs font-bold text-emerald-600 hover:text-emerald-700">Agregar orden</button>
-                            </div>
-                            <div className="space-y-4">
-                                {eegOrders.map((order: any, index: number) => (
-                                    <div key={`eeg-${index}`} className="bg-white border border-emerald-100 rounded-xl p-4 space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <p className="text-xs font-bold text-emerald-500 uppercase">Orden #{index + 1}</p>
-                                            <button type="button" onClick={() => setValue('eegOrders', eegOrders.filter((_: any, i: number) => i !== index))}
-                                                className="text-[11px] font-bold text-red-500 hover:text-red-600">Eliminar</button>
-                                        </div>
-                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                            <div className="space-y-1">
-                                                <label className="text-xs font-bold text-slate-500 uppercase tracking-widest">Tipo de estudio</label>
-                                                <input list={`eeg-options-${index}`} {...register(`eegOrders.${index}.examName`)}
-                                                    className="w-full px-3 py-2 rounded-lg border text-sm text-slate-700 focus:outline-none focus:ring-2 bg-white border-emerald-200 focus:ring-emerald-200 focus:border-emerald-500" placeholder="Seleccione o escriba" />
-                                                <datalist id={`eeg-options-${index}`}>{eegExams.map(exam => <option key={exam} value={exam} />)}</datalist>
-                                            </div>
-                                            <div className="space-y-1">
-                                                <label className="text-xs font-bold text-slate-500 uppercase tracking-widest">Horas del estudio</label>
-                                                <select {...register(`eegOrders.${index}.duration`)}
-                                                    className="w-full px-3 py-2 rounded-lg border text-sm text-slate-700 focus:outline-none focus:ring-2 bg-white border-emerald-200 focus:ring-emerald-200 focus:border-emerald-500">
-                                                    {EG_DURATIONS.map(d => <option key={d} value={d}>{d}</option>)}
-                                                </select>
-                                            </div>
-                                            <div className="space-y-1">
-                                                <label className="text-xs font-bold text-slate-500 uppercase tracking-widest">Diagnóstico probable</label>
-                                                <input {...register(`eegOrders.${index}.probableDiagnosis`)}
-                                                    className="w-full px-3 py-2 rounded-lg border text-sm text-slate-700 focus:outline-none focus:ring-2 border-emerald-200 focus:ring-emerald-200 focus:border-emerald-500" placeholder="Diagnóstico probable" />
-                                            </div>
-                                        </div>
-                                        <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                                            {[{ key: 'cctcg', label: 'CCTCG' }, { key: 'cpc', label: 'CPC' }, { key: 'cpcSecGeneralizadas', label: 'CPC Sec. Gen.' },
-                                              { key: 'ausencias', label: 'Ausencias' }, { key: 'crisisMioclonicas', label: 'Crisis Mioclónicas' }, { key: 'crisisEstaticas', label: 'Crisis Estáticas' }
-                                            ].map(item => (
-                                                <label key={item.key} className="flex items-center gap-2 text-xs font-semibold text-slate-600">
-                                                    <input type="checkbox" {...register(`eegOrders.${index}.${item.key}`)} className="w-4 h-4" />{item.label}
-                                                </label>
-                                            ))}
-                                        </div>
-                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                            <div className="space-y-1">
-                                                <label className="text-xs font-bold text-slate-500 uppercase tracking-widest">Indicaciones especiales</label>
-                                                <textarea rows={2} {...register(`eegOrders.${index}.specialIndications`)}
-                                                    className="w-full px-3 py-2 rounded-lg border text-sm text-slate-700 focus:outline-none focus:ring-2 border-emerald-200 focus:ring-emerald-200 focus:border-emerald-500" />
-                                            </div>
-                                            <div className="space-y-1">
-                                                <label className="text-xs font-bold text-slate-500 uppercase tracking-widest">Medicado(a) con</label>
-                                                <input {...register(`eegOrders.${index}.medicatedWith`)}
-                                                    className="w-full px-3 py-2 rounded-lg border text-sm text-slate-700 focus:outline-none focus:ring-2 border-emerald-200 focus:ring-emerald-200 focus:border-emerald-500" />
-                                            </div>
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-                </div>
-            )}
-
             {/* OPTIONAL EXAMS */}
             <div>
                <label className="block text-sm font-bold text-slate-700 mb-3">Exámenes Opcionales</label>
@@ -879,8 +777,18 @@ export const StepExams: React.FC<StepExamsProps> = ({ userSpecialties, patient, 
                  </label>
                  <textarea rows={4} {...register('referralNote')} placeholder="Observaciones generales para cualquier laboratorio..."
                      className="w-full rounded-lg border shadow-sm focus:ring-2 p-3 bg-white text-slate-900 border-slate-300 focus:border-brand-500 focus:ring-brand-200 resize-none" />
-             </div>
-        </div>
+              </div>
+
+        {specialOrderModal && <SpecialExamOrderModal
+          key={`${specialOrderModal.kind}-${specialOrderModal.index ?? 'new'}`}
+          kind={specialOrderModal.kind}
+          editing={specialOrderModal.index !== undefined}
+          initialOrder={specialOrderModal.index === undefined
+            ? (specialOrderModal.kind === 'resonance' ? createResonanceOrder() : createEegOrder())
+            : (specialOrderModal.kind === 'resonance' ? resonanceOrders[specialOrderModal.index] : eegOrders[specialOrderModal.index])}
+          onClose={() => setSpecialOrderModal(null)}
+          onSave={saveSpecialOrder}
+        />}
 
         {/* VALIDATION MODAL */}
         <ExamValidationModal

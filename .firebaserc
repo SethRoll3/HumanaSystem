@@ -1,5 +1,18 @@
 {
   "projects": {
     "default": "asociacionhumanasys"
-  }
+  },
+  "targets": {
+    "asociacionhumanasys": {
+      "hosting": {
+        "production": [
+          "asociacionhumanasys"
+        ],
+        "staging": [
+          "asociacionhumanasys-staging"
+        ]
+      }
+    }
+  },
+  "etags": {}
 }

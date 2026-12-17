@@ -6,7 +6,7 @@ import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, storage } from '../firebase/config.ts';
 import { motion, AnimatePresence } from 'framer-motion';
 import { UserProfile, Patient, PatientFile, Specialty, Clinic } from '../types.ts';
-import { Users, ClipboardList, Package, FlaskConical, Stethoscope, History, Edit2, Trash2, Ban, Plus, X, Save, Loader2, AlertTriangle, CheckCircle, Search, UserMinus, ShieldAlert, ChevronLeft, ChevronRight, Globe, Building2, UploadCloud, FileText, Database, Download, Upload, Clock, FileSpreadsheet, Cloud, Wallet, Camera, RefreshCw, BarChart3 } from 'lucide-react';
+import { Users, ClipboardList, Package, FlaskConical, Stethoscope, History, Edit2, Trash2, Ban, Plus, X, Save, Loader2, AlertTriangle, CheckCircle, Search, UserMinus, ShieldAlert, ChevronLeft, ChevronRight, Globe, Building2, UploadCloud, FileText, Database, Download, Upload, Clock, FileSpreadsheet, Cloud, Wallet, Camera, RefreshCw, BarChart3, Target } from 'lucide-react';
 import { toast } from 'sonner';
 import { logAuditAction } from '../services/auditService.ts';
 import { createSystemUser, updateSystemUser } from '../services/userService.ts';
@@ -22,6 +22,20 @@ import { DoctorScheduleAdmin } from '../components/Admin/DoctorScheduleManager.t
 import { QualityReportsAudit } from '../components/Admin/QualityReportsAudit.tsx';
 import { ReportsDashboard } from '../components/Admin/ReportsDashboard.tsx';
 import { DiagnosticProfilesAdmin } from '../components/Admin/DiagnosticProfilesAdmin.tsx';
+import { ConsultationGoalsAdmin } from '../components/Admin/ConsultationGoalsAdmin.tsx';
+
+const getGuatemalaTodayKey = () => {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Guatemala', year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(new Date()).reduce<Record<string, string>>((result, part) => {
+      if (part.type !== 'literal') result[part.type] = part.value;
+      return result;
+    }, {});
+  return `${parts.year}-${parts.month}-${parts.day}`;
+};
+const getGuatemalaWeekdayIndex = () => {
+  const weekday = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Guatemala', weekday: 'short' }).format(new Date());
+  return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(weekday);
+};
 // @ts-ignore
 import * as XLSX from 'xlsx';
 
@@ -29,7 +43,7 @@ interface AdminPanelProps {
   user: UserProfile;
 }
 
-type AdminTab = 'users' | 'patients' | 'inventory' | 'laboratories' | 'external' | 'pathologies' | 'specialties' | 'forms' | 'logs' | 'security' | 'accounting' | 'clinics' | 'doctor_schedule' | 'quality_reports' | 'reports_dashboard' | 'diagnostic_profiles';
+type AdminTab = 'users' | 'patients' | 'inventory' | 'laboratories' | 'external' | 'pathologies' | 'specialties' | 'forms' | 'logs' | 'security' | 'accounting' | 'clinics' | 'doctor_schedule' | 'quality_reports' | 'reports_dashboard' | 'diagnostic_profiles' | 'monthly_target';
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
@@ -585,6 +599,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
   const tabs: {id: AdminTab, label: string, icon: any}[] = [
       { id: 'accounting', label: 'Contabilidad', icon: Wallet },
       { id: 'reports_dashboard', label: 'Dashboard Reportes', icon: BarChart3 },
+      { id: 'monthly_target', label: 'Metas del Mes', icon: Target },
       { id: 'users', label: 'Usuarios', icon: Users },
       { id: 'patients', label: 'Pacientes', icon: ClipboardList },
       { id: 'inventory', label: 'Inventario', icon: Package },
@@ -602,6 +617,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
   ];
 
   const DAYS = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+  const backupReminderDue = (backupConfig.days || []).includes(getGuatemalaWeekdayIndex())
+    && backupConfig.lastBackupDate !== getGuatemalaTodayKey();
   const hasZones = (muni: string) => MUNICIPALITIES_WITH_ZONES.includes(muni);
 
   const calculateAgeFromBirthDate = (dateStr: string) => {
@@ -656,6 +673,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
                 <AccountingDashboard />
             ) : activeTab === 'reports_dashboard' ? (
                 <ReportsDashboard />
+            ) : activeTab === 'monthly_target' ? (
+                <ConsultationGoalsAdmin currentUser={user} />
             ) : activeTab === 'forms' ? (
                 <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden flex flex-col min-h-[650px]">
                     <SpecialtyFormsAdmin />
@@ -673,7 +692,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
             ) : activeTab === 'security' ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 md:p-8">
-                        <h3 className="font-bold text-slate-800 text-xl flex items-center gap-2 mb-4"><Clock className="w-6 h-6 text-brand-600"/> Programación Automática</h3>
+                        <h3 className="font-bold text-slate-800 text-xl flex items-center gap-2 mb-2"><Clock className="w-6 h-6 text-brand-600"/> Recordatorio de respaldo</h3>
+                        <p className="text-sm text-slate-500 mb-4">Selecciona los días para recibir un aviso. El archivo solo se genera cuando presionas “Respaldo Sistema”.</p>
+                        {backupReminderDue && <div role="status" className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-semibold text-amber-900">
+                            Hoy corresponde generar manualmente el respaldo. Pulsa “Respaldo Sistema” cuando estés listo; el sistema no lo genera por sí solo.
+                        </div>}
                         <div className="flex flex-wrap gap-3 mb-8">
                             {DAYS.map((day, idx) => (
                                 <button key={day} onClick={() => toggleBackupDay(idx)} className={`px-4 py-2 rounded-xl text-xs font-bold border transition-all ${backupConfig.days?.includes(idx) ? 'bg-brand-600 text-white border-brand-600 shadow-md' : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'}`}>{day}</button>
@@ -759,7 +782,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ user }) => {
                                     <tr><td colSpan={10} className="p-24 text-center animate-pulse text-slate-300 font-bold uppercase text-xs tracking-widest">Cargando...</td></tr>
                                 ) : currentItems.length > 0 ? currentItems.map((item, idx) => (
                                     <tr key={item.id} className="hover:bg-slate-50/80 transition-colors text-sm">
-                                        {activeTab === 'users' && <><td className="p-4 font-bold text-slate-800">{item.name}</td><td className="p-4"><span className="px-3 py-1 bg-brand-50 text-brand-600 rounded-full text-[10px] font-bold uppercase border border-brand-100">{item.role}</span></td><td className="p-4">{item.isActive !== false ? <span className="text-emerald-600 flex items-center gap-1.5 font-bold text-xs"><CheckCircle className="w-3 h-3"/> Activo</span> : <span className="text-red-400 flex items-center gap-1.5 font-bold text-xs"><ShieldAlert className="w-3 h-3"/> Inactivo</span>}</td><td className="p-4 text-right flex items-center justify-end gap-2"><button onClick={() => handleOpenModal(item)} className="p-2.5 bg-brand-50 text-brand-600 hover:bg-brand-100 rounded-xl transition shadow-sm"><Edit2 className="w-4 h-4"/></button></td></>}
+                                        {activeTab === 'users' && <><td className="p-4 font-bold text-slate-800">{item.name}</td><td className="p-4"><span className="px-3 py-1 bg-brand-50 text-brand-600 rounded-full text-[10px] font-bold uppercase border border-brand-100">{item.role === 'cashier' ? 'Cajera' : item.role}</span></td><td className="p-4">{item.isActive !== false ? <span className="text-emerald-600 flex items-center gap-1.5 font-bold text-xs"><CheckCircle className="w-3 h-3"/> Activo</span> : <span className="text-red-400 flex items-center gap-1.5 font-bold text-xs"><ShieldAlert className="w-3 h-3"/> Inactivo</span>}</td><td className="p-4 text-right flex items-center justify-end gap-2"><button onClick={() => handleOpenModal(item)} className="p-2.5 bg-brand-50 text-brand-600 hover:bg-brand-100 rounded-xl transition shadow-sm"><Edit2 className="w-4 h-4"/></button></td></>}
                                         {activeTab === 'inventory' && <><td className="p-4 text-xs font-mono text-slate-500">{indexOfFirstItem + idx + 1}</td><td className="p-4 text-xs font-mono text-slate-500">{item.code || '—'}</td><td className="p-4 font-bold text-slate-800">{item.name}</td><td className="p-4 text-xs text-slate-500">{item.activeIngredient || '—'}</td><td className="p-4 text-xs text-slate-500">{item.presentation || item.measure || '—'}</td><td className="p-4 text-sm font-mono font-bold text-slate-700">Q {item.cost?.toFixed(2) || '0.00'}</td><td className="p-4 text-sm font-bold text-emerald-800">Q {item.price?.toFixed(2) || '0.00'}</td><td className="p-4 text-right flex items-center justify-end gap-2"><button onClick={() => handleOpenModal(item)} className="p-2.5 bg-brand-50 text-brand-600 hover:bg-brand-100 rounded-xl transition shadow-sm"><Edit2 className="w-4 h-4"/></button><button onClick={() => { setItemToDelete(item); setIsDeleteModalOpen(true); }} className="p-2.5 bg-red-50 text-red-500 hover:bg-red-100 rounded-xl transition shadow-sm"><Trash2 className="w-4 h-4"/></button></td></>}
                                         {activeTab === 'laboratories' && <><td className="p-4 text-xs font-mono text-slate-500">{item.code || '—'}</td><td className="p-4 font-bold text-slate-800">{item.name}</td><td className="p-4 text-sm font-medium text-slate-700">{item.measure || 'U'}</td><td className="p-4 text-sm font-mono font-bold text-slate-700">Q {item.cost?.toFixed(2) || '0.00'}</td><td className="p-4 text-sm font-bold text-emerald-800">Q {item.price?.toFixed(2) || '0.00'}</td><td className="p-4 text-right flex items-center justify-end gap-2"><button onClick={() => handleOpenModal(item)} className="p-2.5 bg-brand-50 text-brand-600 hover:bg-brand-100 rounded-xl transition shadow-sm"><Edit2 className="w-4 h-4"/></button><button onClick={() => { setItemToDelete(item); setIsDeleteModalOpen(true); }} className="p-2.5 bg-red-50 text-red-500 hover:bg-red-100 rounded-xl transition shadow-sm"><Trash2 className="w-4 h-4"/></button></td></>}
                                         {activeTab === 'patients' && <><td className="p-4 font-bold text-slate-800">{item.fullName}</td><td className="p-4 text-slate-500 font-mono font-bold">{item.dpi || '—'}</td><td className="p-4 text-slate-500 font-mono font-bold">{item.billingCode || '—'}</td><td className="p-4">{item.isActive !== false ? <span className="text-emerald-600 flex items-center gap-1.5 font-bold text-xs"><CheckCircle className="w-3 h-3"/> Activo</span> : <span className="text-red-400 flex items-center gap-1.5 font-bold text-xs"><Ban className="w-3 h-3"/> Baja</span>}</td><td className="p-4 text-right flex items-center justify-end gap-2"><button onClick={() => handleOpenModal(item)} className="p-2.5 bg-brand-50 text-brand-600 hover:bg-brand-100 rounded-xl transition shadow-sm"><Edit2 className="w-4 h-4"/></button></td></>}

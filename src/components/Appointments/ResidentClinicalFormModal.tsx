@@ -10,6 +10,7 @@ import { patientService } from '../../services/patientService';
 import { logAuditAction } from '../../services/auditService';
 
 interface ResidentClinicalFormValues {
+  residentReasonForConsultation?: string;
   specialtyFormId?: string;
   specialtyFormName?: string;
   specialtyData?: Record<string, any>;
@@ -42,6 +43,7 @@ export const ResidentClinicalFormModal: React.FC<ResidentClinicalFormModalProps>
   const [forceSelectToken, setForceSelectToken] = useState(0);
 
   const getAppointmentDefaults = (): ResidentClinicalFormValues => ({
+    residentReasonForConsultation: appointment.residentReasonForConsultation || '',
     specialtyFormId: appointment.residentSpecialtyFormId || undefined,
     specialtyFormName: appointment.residentSpecialtyFormName || undefined,
     specialtyData: appointment.residentSpecialtyData || {}
@@ -140,6 +142,9 @@ export const ResidentClinicalFormModal: React.FC<ResidentClinicalFormModalProps>
 
       const updates: Partial<Appointment> = {
         residentClinicalCompleted: true,
+        residentReasonForConsultation: (raw.residentReasonForConsultation || '').trim(),
+        residentReasonRecordedAt: Date.now(),
+        residentReasonRecordedBy: currentUser.name,
         residentSpecialtyFormId: specialtyFormId || null,
         residentSpecialtyFormName: specialtyFormName || null,
         residentSpecialtyData: filteredSpecialtyData || {}
@@ -178,6 +183,7 @@ export const ResidentClinicalFormModal: React.FC<ResidentClinicalFormModalProps>
     const data = (ficha as any).specialtyData as Record<string, any> | undefined;
 
     methods.reset({
+      residentReasonForConsultation: methods.getValues('residentReasonForConsultation') || '',
       specialtyFormId: formId || undefined,
       specialtyFormName: formName || undefined,
       specialtyData: data || {}
@@ -190,6 +196,7 @@ export const ResidentClinicalFormModal: React.FC<ResidentClinicalFormModalProps>
   const handleSelectEmptyForm = (formId: string) => {
     const formName = availableForms.find(form => form.id === formId)?.name;
     methods.reset({
+      residentReasonForConsultation: methods.getValues('residentReasonForConsultation') || '',
       specialtyFormId: formId,
       specialtyFormName: formName || undefined,
       specialtyData: {}
@@ -330,6 +337,20 @@ export const ResidentClinicalFormModal: React.FC<ResidentClinicalFormModalProps>
                 Todas las fichas ya tienen registro para este paciente.
               </div>
             )}
+          </div>
+
+          <div className="bg-white border-2 border-brand-200 rounded-2xl p-5 shadow-sm">
+            <label className="flex items-center gap-2 text-sm font-bold text-slate-700 uppercase tracking-wide mb-2">
+              <Stethoscope className="w-4 h-4 text-brand-600" /> Motivo de la consulta
+            </label>
+            <textarea
+              rows={3}
+              {...methods.register('residentReasonForConsultation')}
+              aria-label="Motivo de la consulta"
+              placeholder="Escriba aquí el motivo de la consulta según lo refiere el paciente..."
+              className="w-full resize-y rounded-xl border border-slate-300 bg-white p-4 text-base text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-brand-200"
+            />
+            <p className="mt-2 text-xs text-slate-500">Texto libre. Este será el motivo que se muestre en la ficha, el detalle de la cita y el historial.</p>
           </div>
 
           <FormProvider {...methods}>

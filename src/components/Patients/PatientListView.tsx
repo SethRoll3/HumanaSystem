@@ -129,6 +129,9 @@ export const PatientListView: React.FC<PatientListViewProps> = ({
                 </div>
                 <div className="flex-1">
                   <p className="text-sm font-bold text-slate-800">{patient.fullName}</p>
+                  {patient.preferredName && (
+                    <p className="text-xs font-semibold text-brand-600 mt-0.5">Nombre habitual: {patient.preferredName}</p>
+                  )}
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-1">
                     <span className="flex items-center gap-1 font-mono">
                       <Hash className="w-3 h-3" />
